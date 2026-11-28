@@ -1,10 +1,10 @@
 #![allow(dead_code)]
 
+use chacha20::ChaCha8Rng;
 use race_engine_core::{
     EntrantInput, LoadedParams, Plan, PreparedRace, Stats, Temperament, Venue, default_params,
     fast_rng, parse_venues, plan_race,
 };
-use rand_chacha::ChaCha8Rng;
 use rand_core::Rng;
 
 pub const VENUES_JSON: &str = include_str!("../../../../../shared/venues.json");

@@ -32,14 +32,43 @@ pub fn dry_run_durations(
     runs: u32,
 ) -> Result<Vec<f64>, EngineError> {
     let race = PreparedRace::new(params, venue, species, laps, entrants)?;
-    (0..runs)
-        .map(|run| {
-            let label = format!("plan|{}|{}|{}|{}", venue.id, venue.version, laps, run);
-            let mut rng = fast_rng(Sha256::digest(label.as_bytes()).into());
-            let outcome = simulate_from(&race, None, &mut rng)?;
-            Ok(f64::from(outcome.finish_tick) * f64::from(race.tick_ms) / 1000.0)
-        })
+    let jobs: Vec<(&PreparedRace, u32, u32)> = (0..runs).map(|run| (&race, laps, run)).collect();
+    parallel_map(&jobs, |&(race, laps, run)| dry_run(race, venue, laps, run))
+        .into_iter()
         .collect()
+}
+
+fn dry_run(race: &PreparedRace, venue: &Venue, laps: u32, run: u32) -> Result<f64, EngineError> {
+    let label = format!("plan|{}|{}|{}|{}", venue.id, venue.version, laps, run);
+    let seed: [u8; 32] = Sha256::digest(label.as_bytes()).into();
+    let mut rng = fast_rng(seed);
+    let outcome = simulate_from(race, None, &mut rng)?;
+    Ok(f64::from(outcome.finish_tick) * f64::from(race.tick_ms) / 1000.0)
+}
+
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(&work).collect();
+    }
+    let chunk = items.len().div_ceil(workers);
+    let work = &work;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(work).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect()
+    })
 }
 
 pub fn median(values: &[f64]) -> f64 {
@@ -74,15 +103,29 @@ pub fn plan_race(
         })?;
     venue.validate()?;
     let runs = params.params.planning.dry_runs.max(1);
-    let candidates = (venue.laps_range[0]..=venue.laps_range[1])
+    let races = (venue.laps_range[0]..=venue.laps_range[1])
         .map(|laps| {
-            let durations = dry_run_durations(params, venue, species, laps, entrants, runs)?;
-            Ok(LapEstimate {
-                laps,
-                median_duration_sec: median(&durations),
-            })
+            PreparedRace::new(params, venue, species, laps, entrants).map(|race| (laps, race))
         })
         .collect::<Result<Vec<_>, EngineError>>()?;
+    let jobs: Vec<(usize, u32)> = (0..races.len())
+        .flat_map(|candidate| (0..runs).map(move |run| (candidate, run)))
+        .collect();
+    let durations = parallel_map(&jobs, |&(candidate, run)| {
+        let (laps, race) = &races[candidate];
+        dry_run(race, venue, *laps, run)
+    });
+    let mut candidates = Vec::with_capacity(races.len());
+    for ((laps, _), chunk) in races.iter().zip(durations.chunks(runs as usize)) {
+        let chunk = chunk
+            .iter()
+            .cloned()
+            .collect::<Result<Vec<f64>, EngineError>>()?;
+        candidates.push(LapEstimate {
+            laps: *laps,
+            median_duration_sec: median(&chunk),
+        });
+    }
     let distance_outside = |value: f64| {
         if value < window.min_sec {
             window.min_sec - value

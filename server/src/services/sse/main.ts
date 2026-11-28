@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import type { ServerResponse } from 'node:http';
 import type { Envelope } from '../../gen/ars/v1/events.ts';
 import { sha256 } from '../../lib/crypto.ts';
 import { many, one, type Pool } from '../../lib/db.ts';
@@ -16,7 +15,9 @@ import { issueQuote, loadLegs } from '../../read/cashout.ts';
 import { loadMarket, marketsForRace } from '../../read/markets.ts';
 import { liveState, loadRace } from '../../read/races.ts';
 
-type Connection = { id: string; raceId: string; userId: string | null; res: ServerResponse; lastCashout: number };
+type Sink = { write(chunk: string | Buffer): unknown; end(): unknown };
+
+export type Connection = { id: string; raceId: string; userId: string | null; res: Sink; lastCashout: number };
 
 function addTo<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
   map.set(key, (map.get(key) ?? new Set()).add(value));
@@ -28,28 +29,41 @@ function removeFrom<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
   if (set?.size === 0) map.delete(key);
 }
 
-export class Gateway {
-  pool: Pool;
-  redis: Redis;
+export function sseFrame(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+const PING_FRAME = Buffer.from(sseFrame('ping', {}));
+
+export class Fanout {
   byRace = new Map<string, Set<Connection>>();
   byUser = new Map<string, Set<Connection>>();
-
-  constructor(pool: Pool, redis: Redis) {
-    this.pool = pool;
-    this.redis = redis;
-  }
 
   all(): Connection[] {
     return [...this.byRace.values()].flatMap((connections) => Array.from(connections));
   }
 
   send(connection: Connection, event: string, data: unknown): void {
-    connection.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    connection.res.write(sseFrame(event, data));
     instruments.sseEvents().add(1, { event });
   }
 
   broadcast(raceId: string, event: string, data: unknown): void {
-    for (const connection of this.byRace.get(raceId) ?? []) this.send(connection, event, data);
+    const connections = this.byRace.get(raceId);
+    if (!connections?.size) return;
+    const frame = Buffer.from(sseFrame(event, data));
+    for (const connection of connections) connection.res.write(frame);
+    instruments.sseEvents().add(connections.size, { event });
+  }
+
+  pingAll(): void {
+    let count = 0;
+    for (const connections of this.byRace.values())
+      for (const connection of connections) {
+        connection.res.write(PING_FRAME);
+        count += 1;
+      }
+    if (count > 0) instruments.sseEvents().add(count, { event: 'ping' });
   }
 
   watching(raceId: string): boolean {
@@ -64,6 +78,17 @@ export class Gateway {
   remove(connection: Connection): void {
     removeFrom(this.byRace, connection.raceId, connection);
     if (connection.userId) removeFrom(this.byUser, connection.userId, connection);
+  }
+}
+
+export class Gateway extends Fanout {
+  pool: Pool;
+  redis: Redis;
+
+  constructor(pool: Pool, redis: Redis) {
+    super();
+    this.pool = pool;
+    this.redis = redis;
   }
 
   async userFromCookie(token: string | undefined): Promise<string | null> {
@@ -231,9 +256,7 @@ export async function start(): Promise<void> {
   const server = runtime.serve(router, 3001);
   server.requestTimeout = 0;
   server.headersTimeout = 0;
-  const ping = setInterval(() => {
-    for (const connection of gateway.all()) gateway.send(connection, 'ping', {});
-  }, 15_000);
+  const ping = setInterval(() => gateway.pingAll(), 15_000);
   runtime.onStop(() => {
     clearInterval(ping);
     for (const connection of gateway.all()) connection.res.end();
