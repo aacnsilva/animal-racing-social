@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { TrackPath } from '../lib/track';
 import { acacia, broadleaf, bush, cactus, conifer, grassTuft, palm, rock, swayMaterial } from './foliage';
-import { fbm2, noise2 } from './kit';
+import { bufferGeometry, extendShader, fbm2, noise2 } from './kit';
 import { addMacroVariation, surfaceMaterial, surfaceTextures } from './textures';
 
 export type LandVenue = {
@@ -34,11 +34,23 @@ type Theme = {
   lineOpacity: number;
 };
 
-const THEMES: Record<string, Theme> = {
+const BASE = {
+  ground: 'GRASS',
+  trackTint: '#ffffff',
+  groundTint: '#ffffff',
+  terrace: 0,
+  lake: null,
+  tufts: 0,
+  tuftHeight: 0.2,
+  tuftLight: '#ffffff',
+  tuftDark: '#ffffff',
+  stripes: 0,
+  lineOpacity: 0.5,
+};
+
+const THEMES: Record<string, Omit<Theme, keyof typeof BASE> & Partial<Theme>> = {
   GRASS: {
-    ground: 'GRASS',
     track: 'TURF',
-    trackTint: '#ffffff',
     groundTint: '#f2f4ea',
     farTint: '#b9cfa0',
     rockTint: '#b7a892',
@@ -46,13 +58,11 @@ const THEMES: Record<string, Theme> = {
     rolling: 16,
     mountains: 85,
     ridged: 0.25,
-    terrace: 0,
     peakLine: 0.82,
     lake: '#3c6f86',
     lakeRoughness: 0.05,
     shoreTint: '#d8cfa0',
     tufts: 22000,
-    tuftHeight: 0.2,
     tuftLight: '#5c9238',
     tuftDark: '#234a1b',
     stripes: 0.085,
@@ -62,7 +72,6 @@ const THEMES: Record<string, Theme> = {
     ground: 'SAND',
     track: 'SAND',
     trackTint: '#d2c4ae',
-    groundTint: '#ffffff',
     farTint: '#f0d9b0',
     rockTint: '#b06a44',
     peakTint: '#a85a3a',
@@ -74,17 +83,9 @@ const THEMES: Record<string, Theme> = {
     lake: '#2f8fa0',
     lakeRoughness: 0.04,
     shoreTint: '#8fae62',
-    tufts: 0,
-    tuftHeight: 0.3,
-    tuftLight: '#b8b46a',
-    tuftDark: '#6f7a3a',
-    stripes: 0,
-    lineOpacity: 0.5,
   },
   DIRT: {
-    ground: 'GRASS',
     track: 'DIRT',
-    trackTint: '#ffffff',
     groundTint: '#e9cf9a',
     farTint: '#d9b98a',
     rockTint: '#c98a5c',
@@ -94,20 +95,14 @@ const THEMES: Record<string, Theme> = {
     ridged: 0.3,
     terrace: 1,
     peakLine: 0.45,
-    lake: null,
     lakeRoughness: 0.1,
     shoreTint: '#c9a878',
     tufts: 9000,
-    tuftHeight: 0.2,
     tuftLight: '#8f9448',
     tuftDark: '#4a5226',
-    stripes: 0,
-    lineOpacity: 0.5,
   },
   MUD: {
-    ground: 'GRASS',
     track: 'MUD',
-    trackTint: '#ffffff',
     groundTint: '#b9cfa2',
     farTint: '#8fb08a',
     rockTint: '#6f7a5c',
@@ -115,7 +110,6 @@ const THEMES: Record<string, Theme> = {
     rolling: 10,
     mountains: 55,
     ridged: 0.15,
-    terrace: 0,
     peakLine: 0.9,
     lake: '#4f5a3c',
     lakeRoughness: 0.08,
@@ -124,32 +118,58 @@ const THEMES: Record<string, Theme> = {
     tuftHeight: 0.36,
     tuftLight: '#6f9a40',
     tuftDark: '#2a4a1c',
-    stripes: 0,
     lineOpacity: 0.28,
   },
   ICE: {
     ground: 'SNOW',
     track: 'ICE',
-    trackTint: '#ffffff',
-    groundTint: '#ffffff',
     farTint: '#eef4fa',
     rockTint: '#6f7480',
     peakTint: '#ffffff',
     rolling: 7,
     mountains: 140,
     ridged: 0.75,
-    terrace: 0,
     peakLine: 0.3,
     lake: '#9fc6dc',
     lakeRoughness: 0.12,
     shoreTint: '#e6f0f6',
-    tufts: 0,
-    tuftHeight: 0.3,
-    tuftLight: '#ffffff',
-    tuftDark: '#ffffff',
-    stripes: 0,
     lineOpacity: 0.6,
   },
+};
+
+type Scenery = [(seed: number) => THREE.BufferGeometry, [number, number] | null, number][];
+
+const SCENERY: Record<string, Scenery> = {
+  SAND: [
+    [palm, [0.02, 2], 1],
+    [acacia, [0.012, 2.5], 1],
+    [cactus, null, 0.9],
+    [(seed) => rock(seed, '#c9a27a'), null, 1.6],
+  ],
+  ICE: [
+    [(seed) => conifer(seed, '#3f6a4c', '#1c3a2c', 0.85), [0.008, 2], 1],
+    [(seed) => conifer(seed, '#4a7556', '#20402f', 0.6), [0.008, 2], 0.8],
+    [(seed) => rock(seed, '#dfe8ef'), null, 1.8],
+    [(seed) => rock(seed, '#8d94a0'), null, 1.4],
+  ],
+  DIRT: [
+    [acacia, [0.012, 2.5], 1.1],
+    [(seed) => conifer(seed, '#5f7a3c', '#33482a', 0), [0.008, 2], 0.85],
+    [(seed) => bush(seed, '#9a9a4c', '#55602c'), [0.01, 0.3], 1],
+    [(seed) => rock(seed, '#b98a62'), null, 1.9],
+  ],
+  MUD: [
+    [(seed) => broadleaf(seed, '#4f8a35', '#1d3f1a'), [0.014, 2], 1.25],
+    [palm, [0.02, 2], 1],
+    [(seed) => bush(seed, '#5f9a3a', '#234a1c'), [0.012, 0.3], 1.3],
+    [(seed) => rock(seed, '#6f7566'), null, 1.5],
+  ],
+  GRASS: [
+    [(seed) => broadleaf(seed, '#5a8f36', '#1b3a17'), [0.014, 2], 1.1],
+    [(seed) => conifer(seed, '#3f6f35', '#16301b', 0), [0.008, 2], 0.9],
+    [(seed) => bush(seed, '#5f9038', '#234a1c'), [0.012, 0.3], 1],
+    [(seed) => rock(seed, '#9c9a92'), null, 1.3],
+  ],
 };
 
 const smooth = (a: number, b: number, x: number) => {
@@ -165,19 +185,18 @@ function ribbon(
   tile: number,
   paint?: (out: THREE.Color, s: number, column: number) => void,
 ): THREE.BufferGeometry {
-  const positions: number[] = [];
-  const uvs: number[] = [];
+  const position: number[] = [];
+  const uv: number[] = [];
   const colors: number[] = [];
   const index: number[] = [];
-  const samples = track.samples(step);
   const columns = offsets.length;
   const p = { x: 0, y: 0, z: 0 };
   const color = new THREE.Color();
-  samples.forEach((s, i) => {
+  track.samples(step).forEach((s, i) => {
     offsets.forEach((offset, c) => {
       track.point(s, offset, p);
-      positions.push(p.x, p.y + lifts[c], p.z);
-      uvs.push(offset / tile, s / tile);
+      position.push(p.x, p.y + lifts[c], p.z);
+      uv.push(offset / tile, s / tile);
       color.setRGB(1, 1, 1);
       paint?.(color, s, c);
       colors.push(color.r, color.g, color.b);
@@ -192,16 +211,19 @@ function ribbon(
       else index.push(p00, p01, p10, p01, p11, p10);
     }
   });
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geometry.setIndex(index);
+  const geometry = bufferGeometry({ position, uv, color: colors }, index);
   geometry.computeVertexNormals();
   return geometry;
 }
 
 type Placement = { x: number; y: number; z: number; scale: number; rot: number };
+
+function place<T extends THREE.Object3D>(parent: THREE.Object3D, object: T, cast = false, receive = true): T {
+  object.castShadow = cast;
+  object.receiveShadow = receive;
+  parent.add(object);
+  return object;
+}
 
 function scatterInstances(
   group: THREE.Group,
@@ -210,7 +232,6 @@ function scatterInstances(
   placements: Placement[],
   random: () => number,
   jitter: number,
-  shadow: boolean,
 ): THREE.InstancedMesh | null {
   if (!placements.length) {
     geometry.dispose();
@@ -233,14 +254,11 @@ function scatterInstances(
     const v = 1 - jitter + random() * jitter * 2;
     mesh.setColorAt(i, color.setRGB(v * (1 + (random() - 0.5) * jitter), v, v * (1 + (random() - 0.5) * jitter)));
   });
-  mesh.castShadow = shadow;
-  mesh.receiveShadow = true;
-  group.add(mesh);
-  return mesh;
+  return place(group, mesh, true);
 }
 
 export function buildLandVenue(track: TrackPath, surface: string, random: () => number, seedText: string): LandVenue {
-  const theme = THEMES[surface] ?? THEMES.GRASS;
+  const theme: Theme = { ...BASE, ...(THEMES[surface] ?? THEMES.GRASS) };
   const group = new THREE.Group();
   const time = { value: 0 };
   const size = track.size;
@@ -394,9 +412,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
   ground.setAttribute('color', new THREE.BufferAttribute(gcolors, 3));
   const groundMaterial = surfaceMaterial(theme.ground, { vertexColors: true });
   addMacroVariation(groundMaterial);
-  const groundMesh = new THREE.Mesh(ground, groundMaterial);
-  groundMesh.receiveShadow = true;
-  group.add(groundMesh);
+  place(group, new THREE.Mesh(ground, groundMaterial));
 
   if (lake) {
     const basin = lake;
@@ -421,10 +437,9 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       return points;
     };
     const fan = (rings: THREE.Vector3[][], fill: boolean) => {
-      const positions: number[] = [];
+      const position = rings.flat().flatMap((point) => [point.x, point.y, point.z]);
       const index: number[] = [];
       const n = rings[0].length;
-      rings.forEach((ring) => ring.forEach((point) => positions.push(point.x, point.y, point.z)));
       for (let r = 0; r < rings.length - 1; r += 1) {
         for (let i = 0; i < n; i += 1) {
           const a = r * n + i;
@@ -433,29 +448,24 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
         }
       }
       if (fill) {
-        const centre = positions.length / 3;
-        positions.push(basin.x, rings[rings.length - 1][0].y, basin.z);
+        const centre = position.length / 3;
+        position.push(basin.x, rings[rings.length - 1][0].y, basin.z);
         const base = (rings.length - 1) * n;
         for (let i = 0; i < n; i += 1) index.push(base + i, base + ((i + 1) % n), centre);
       }
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-      geometry.setIndex(index);
+      const uv = position.filter((_, i) => i % 3 !== 1).map((v) => v / 4);
+      const geometry = bufferGeometry({ position, uv }, index);
       geometry.computeVertexNormals();
       const normal = geometry.getAttribute('normal');
       if (normal.getY(0) < 0) geometry.setIndex(index.map((_, i) => index[i - (i % 3) + [0, 2, 1][i % 3]]));
       geometry.computeVertexNormals();
-      const uv = new Float32Array((positions.length / 3) * 2);
-      for (let i = 0; i < positions.length / 3; i += 1) uv.set([positions[i * 3] / 4, positions[i * 3 + 2] / 4], i * 2);
-      geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
       return geometry;
     };
-    const shore = new THREE.Mesh(
-      fan([contour(1.16, bed + 0.02), contour(1.02, bed + 0.05), contour(0.9, bed - 0.14)], false),
-      surfaceMaterial(surface === 'ICE' ? 'SNOW' : 'SAND', { color: theme.shoreTint }),
+    const shore = fan([contour(1.16, bed + 0.02), contour(1.02, bed + 0.05), contour(0.9, bed - 0.14)], false);
+    place(
+      group,
+      new THREE.Mesh(shore, surfaceMaterial(surface === 'ICE' ? 'SNOW' : 'SAND', { color: theme.shoreTint })),
     );
-    shore.receiveShadow = true;
-    group.add(shore);
     const water = new THREE.Mesh(
       fan([contour(0.97, bed - 0.03)], true),
       new THREE.MeshPhysicalMaterial({
@@ -467,8 +477,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
         normalScale: new THREE.Vector2(0.12, 0.12),
       }),
     );
-    water.receiveShadow = true;
-    group.add(water);
+    place(group, water);
   }
 
   const vergeMaterial = surfaceMaterial(theme.ground, { vertexColors: true });
@@ -477,17 +486,10 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     out.copy(groundTint).multiplyScalar(0.92 + noise2(s / 9, column * 3.1, seed) * 0.16);
   };
   const drop = elevated ? -1 : -0.4;
-  const vergeOut = new THREE.Mesh(
-    ribbon(track, [outer, outer + 2, outer + 6, outer + 11], [0.035, 0.03, 0, drop], 2, groundKind.tile, vergePaint),
-    vergeMaterial,
-  );
-  const vergeIn = new THREE.Mesh(
-    ribbon(track, [inner - 9, inner - 5, inner - 2, inner], [drop, 0, 0.03, 0.035], 2, groundKind.tile, vergePaint),
-    vergeMaterial,
-  );
-  vergeOut.receiveShadow = true;
-  vergeIn.receiveShadow = true;
-  group.add(vergeOut, vergeIn);
+  const verge = (offsets: number[], lifts: number[]) =>
+    place(group, new THREE.Mesh(ribbon(track, offsets, lifts, 2, groundKind.tile, vergePaint), vergeMaterial));
+  verge([outer, outer + 2, outer + 6, outer + 11], [0.035, 0.03, 0, drop]);
+  verge([inner - 9, inner - 5, inner - 2, inner], [drop, 0, 0.03, 0.035]);
 
   const trackKind = surfaceTextures(theme.track);
   const trackTint = new THREE.Color(theme.trackTint);
@@ -511,9 +513,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     envMapIntensity: surface === 'ICE' ? 1.2 : surface === 'MUD' ? 0.55 : 1,
   });
   addMacroVariation(trackMaterial, 0.05, 0.5);
-  const trackMesh = new THREE.Mesh(trackGeometry, trackMaterial);
-  trackMesh.receiveShadow = true;
-  group.add(trackMesh);
+  place(group, new THREE.Mesh(trackGeometry, trackMaterial));
 
   const lineMaterial = new THREE.MeshStandardMaterial({
     color: surface === 'ICE' ? '#2f5f9a' : '#f6f4ec',
@@ -527,9 +527,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
   });
   for (let lane = 1; lane < track.lanes; lane += 1) {
     const offset = track.laneOffset(lane) + 0.7;
-    const line = new THREE.Mesh(ribbon(track, [offset - 0.045, offset + 0.045], [0.05, 0.05], 1.5, 1), lineMaterial);
-    line.receiveShadow = true;
-    group.add(line);
+    place(group, new THREE.Mesh(ribbon(track, [offset - 0.045, offset + 0.045], [0.05, 0.05], 1.5, 1), lineMaterial));
   }
 
   const railMaterial = new THREE.MeshStandardMaterial({ color: '#f4f3ee', roughness: 0.35, metalness: 0 });
@@ -550,9 +548,12 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       return new THREE.Vector3(p.x, p.y + 1.02, p.z);
     });
     const curve = new THREE.CatmullRomCurve3(points, true, 'centripetal');
-    const rail = new THREE.Mesh(new THREE.TubeGeometry(curve, points.length * 2, 0.05, 6, true), railMaterial);
-    rail.castShadow = true;
-    group.add(rail);
+    place(
+      group,
+      new THREE.Mesh(new THREE.TubeGeometry(curve, points.length * 2, 0.05, 6, true), railMaterial),
+      true,
+      false,
+    );
     const postSamples = track.samples(3.2).slice(0, -1);
     const posts = new THREE.InstancedMesh(
       new THREE.CylinderGeometry(0.028, 0.034, 1.12, 6),
@@ -571,8 +572,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       matrix.compose(position, quaternion, unit);
       posts.setMatrixAt(i, matrix);
     });
-    posts.castShadow = true;
-    group.add(posts);
+    place(group, posts, true, false);
   }
 
   const straights = track.ranges.filter((range) => range.type !== 'CURVE');
@@ -609,14 +609,8 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     profile.lineTo(base + depth + 3, 0);
     profile.closePath();
     const concrete = surfaceMaterial('PLAIN', { color: '#c9c8c2', roughness: 0.85 });
-    const terrace = new THREE.Mesh(
-      new THREE.ExtrudeGeometry(profile, { depth: length, bevelEnabled: false, steps: 1 }),
-      concrete,
-    );
-    terrace.position.z = -length / 2;
-    terrace.castShadow = true;
-    terrace.receiveShadow = true;
-    standGroup.add(terrace);
+    const terrace = new THREE.ExtrudeGeometry(profile, { depth: length, bevelEnabled: false, steps: 1 });
+    place(standGroup, new THREE.Mesh(terrace, concrete), true).position.z = -length / 2;
 
     const seatMaterial = new THREE.MeshStandardMaterial({ color: '#1f5a4c', roughness: 0.6 });
     const seats = new THREE.InstancedMesh(new THREE.BoxGeometry(0.5, 0.42, length - 1.2), seatMaterial, tiers);
@@ -624,17 +618,13 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       matrix.makeTranslation(base + i * tierDepth + 0.85, (i + 1) * tierHeight + 0.8, 0);
       seats.setMatrixAt(i, matrix);
     }
-    seats.receiveShadow = true;
-    standGroup.add(seats);
+    place(standGroup, seats);
 
     const steel = new THREE.MeshStandardMaterial({ color: '#cfd3d6', roughness: 0.62, metalness: 0.15 });
     const roofHeight = top + 5.2;
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(depth + 7, 0.28, length + 4), steel);
+    const roof = place(standGroup, new THREE.Mesh(new THREE.BoxGeometry(depth + 7, 0.28, length + 4), steel), true);
     roof.position.set(base + depth / 2 - 0.5, roofHeight + 0.6, 0);
     roof.rotation.z = 0.11;
-    roof.castShadow = true;
-    roof.receiveShadow = true;
-    standGroup.add(roof);
     const fascia = new THREE.Mesh(
       new THREE.BoxGeometry(0.3, 0.9, length + 4),
       new THREE.MeshStandardMaterial({ color: '#b8402c', roughness: 0.5 }),
@@ -654,8 +644,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       matrix.makeTranslation(base + depth * 0.55, (roofHeight + 0.6) / 2 + top * 0.25, z);
       columnsMesh.setMatrixAt(i * 2 + 1, matrix);
     }
-    columnsMesh.castShadow = true;
-    standGroup.add(columnsMesh);
+    place(standGroup, columnsMesh, true, false);
     const glass = new THREE.Mesh(
       new THREE.BoxGeometry(0.2, roofHeight - top, length),
       new THREE.MeshPhysicalMaterial({ color: '#20323f', roughness: 0.06, metalness: 0.2, envMapIntensity: 1.5 }),
@@ -668,22 +657,20 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     const bodyGeometry = new THREE.CapsuleGeometry(0.2, 0.42, 2, 7);
     const headGeometry = new THREE.SphereGeometry(0.135, 8, 6);
     const cheer = (material: THREE.MeshStandardMaterial) => {
-      material.onBeforeCompile = (shader) => {
-        shader.uniforms.uTime = time;
-        shader.vertexShader = shader.vertexShader
-          .replace('#include <common>', '#include <common>\nuniform float uTime;')
-          .replace(
-            '#include <begin_vertex>',
-            [
-              '#include <begin_vertex>',
-              'float fan = fract(sin(float(gl_InstanceID) * 12.9898) * 43758.5453);',
-              'float hop = max(0.0, sin(uTime * (3.0 + fan * 4.0) + fan * 40.0)) * step(0.55, fan);',
-              'transformed.y += hop * 0.16 + sin(uTime * 1.3 + fan * 30.0) * 0.015;',
-              'transformed.x += sin(uTime * 0.9 + fan * 17.0) * 0.02;',
-            ].join('\n'),
-          );
-      };
-      material.customProgramCacheKey = () => 'cheer';
+      extendShader(
+        material,
+        'cheer',
+        { uTime: time },
+        {
+          common: 'uniform float uTime;',
+          begin_vertex: [
+            'float fan = fract(sin(float(gl_InstanceID) * 12.9898) * 43758.5453);',
+            'float hop = max(0.0, sin(uTime * (3.0 + fan * 4.0) + fan * 40.0)) * step(0.55, fan);',
+            'transformed.y += hop * 0.16 + sin(uTime * 1.3 + fan * 30.0) * 0.015;',
+            'transformed.x += sin(uTime * 0.9 + fan * 17.0) * 0.02;',
+          ].join('\n'),
+        },
+      );
       return material;
     };
     const bodies = new THREE.InstancedMesh(
@@ -732,10 +719,10 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     bodies.count = count;
     heads.count = count;
     crowd = { bodies, heads, total: count };
-    bodies.castShadow = true;
     bodies.frustumCulled = false;
     heads.frustumCulled = false;
-    standGroup.add(bodies, heads);
+    place(standGroup, bodies, true, false);
+    standGroup.add(heads);
 
     const flagColors = ['#d6453d', '#f2b632', '#3f6ea5', '#f1ede2', '#2f8f7f'];
     const flagGeometry = new THREE.PlaneGeometry(2.4, 1.3, 10, 4);
@@ -752,16 +739,15 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
         roughness: 0.8,
         side: THREE.DoubleSide,
       });
-      flagMaterial.onBeforeCompile = (shader) => {
-        shader.uniforms.uTime = time;
-        shader.vertexShader = shader.vertexShader
-          .replace('#include <common>', '#include <common>\nuniform float uTime;')
-          .replace(
-            '#include <begin_vertex>',
-            `#include <begin_vertex>\nfloat flap = position.x / 2.4;\ntransformed.z += sin(position.x * 3.2 - uTime * 6.0 + ${i.toFixed(1)}) * 0.22 * flap;\ntransformed.y += sin(position.x * 2.1 - uTime * 4.0) * 0.07 * flap - flap * flap * 0.25;`,
-          );
-      };
-      flagMaterial.customProgramCacheKey = () => `flag:${i}`;
+      extendShader(
+        flagMaterial,
+        `flag:${i}`,
+        { uTime: time },
+        {
+          common: 'uniform float uTime;',
+          begin_vertex: `float flap = position.x / 2.4;\ntransformed.z += sin(position.x * 3.2 - uTime * 6.0 + ${i.toFixed(1)}) * 0.22 * flap;\ntransformed.y += sin(position.x * 2.1 - uTime * 4.0) * 0.07 * flap - flap * flap * 0.25;`,
+        },
+      );
       const flag = new THREE.Mesh(flagGeometry, flagMaterial);
       flag.position.set(base + depth + 2, roofHeight + 5.1, z);
       flag.rotation.y = -0.9;
@@ -769,7 +755,6 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     }
     group.add(standGroup);
 
-    const boardFrame = track.frame((longest.start + longest.end) / 2);
     const boards = Math.floor(length / 6);
     const boardColors = ['#12355b', '#b8402c', '#f2b632', '#1f5a4c', '#f1ede2'];
     const boardMesh = new THREE.InstancedMesh(
@@ -786,9 +771,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       boardMesh.setMatrixAt(i, matrix);
       boardMesh.setColorAt(i, color.set(boardColors[i % boardColors.length]));
     }
-    boardMesh.castShadow = true;
-    boardMesh.receiveShadow = true;
-    if (boardFrame) group.add(boardMesh);
+    place(group, boardMesh, true);
   }
 
   const thinned: { mesh: THREE.InstancedMesh; total: number; floor: number }[] = [];
@@ -824,51 +807,10 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     );
   const solidMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 });
   const treeSeed = seed % 50;
-  let kinds: [THREE.BufferGeometry, THREE.Material, boolean, number][];
-  switch (surface) {
-    case 'SAND':
-      kinds = [
-        [palm(treeSeed + 1), foliageMaterial(0.02, 2), true, 1],
-        [acacia(treeSeed + 2), foliageMaterial(0.012, 2.5), true, 1],
-        [cactus(treeSeed + 3), solidMaterial, true, 0.9],
-        [rock(treeSeed + 4, '#c9a27a'), solidMaterial, true, 1.6],
-      ];
-      break;
-    case 'ICE':
-      kinds = [
-        [conifer(treeSeed + 1, '#3f6a4c', '#1c3a2c', 0.85), foliageMaterial(0.008, 2), true, 1],
-        [conifer(treeSeed + 2, '#4a7556', '#20402f', 0.6), foliageMaterial(0.008, 2), true, 0.8],
-        [rock(treeSeed + 3, '#dfe8ef'), solidMaterial, true, 1.8],
-        [rock(treeSeed + 4, '#8d94a0'), solidMaterial, true, 1.4],
-      ];
-      break;
-    case 'DIRT':
-      kinds = [
-        [acacia(treeSeed + 1), foliageMaterial(0.012, 2.5), true, 1.1],
-        [conifer(treeSeed + 2, '#5f7a3c', '#33482a', 0), foliageMaterial(0.008, 2), true, 0.85],
-        [bush(treeSeed + 3, '#9a9a4c', '#55602c'), foliageMaterial(0.01, 0.3), true, 1],
-        [rock(treeSeed + 4, '#b98a62'), solidMaterial, true, 1.9],
-      ];
-      break;
-    case 'MUD':
-      kinds = [
-        [broadleaf(treeSeed + 1, '#4f8a35', '#1d3f1a'), foliageMaterial(0.014, 2), true, 1.25],
-        [palm(treeSeed + 2), foliageMaterial(0.02, 2), true, 1],
-        [bush(treeSeed + 3, '#5f9a3a', '#234a1c'), foliageMaterial(0.012, 0.3), true, 1.3],
-        [rock(treeSeed + 4, '#6f7566'), solidMaterial, true, 1.5],
-      ];
-      break;
-    default:
-      kinds = [
-        [broadleaf(treeSeed + 1, '#5a8f36', '#1b3a17'), foliageMaterial(0.014, 2), true, 1.1],
-        [conifer(treeSeed + 2, '#3f6f35', '#16301b', 0), foliageMaterial(0.008, 2), true, 0.9],
-        [bush(treeSeed + 3, '#5f9038', '#234a1c'), foliageMaterial(0.012, 0.3), true, 1],
-        [rock(treeSeed + 4, '#9c9a92'), solidMaterial, true, 1.3],
-      ];
-  }
-  kinds.forEach(([geometry, material, shadow, scale], i) => {
+  (SCENERY[surface] ?? SCENERY.GRASS).forEach(([build, sway, scale], i) => {
     for (const placement of placements[i]) placement.scale *= scale;
-    const mesh = scatterInstances(group, geometry, material, placements[i], random, 0.14, shadow);
+    const material = sway ? foliageMaterial(sway[0], sway[1]) : solidMaterial;
+    const mesh = scatterInstances(group, build(treeSeed + i + 1), material, placements[i], random, 0.14);
     if (mesh) thinned.push({ mesh, total: mesh.count, floor: 0.3 });
   });
 

@@ -1,60 +1,28 @@
 import { useEffect, useState } from 'react';
-import { api, login, logout, useSession } from '../lib/api';
-import { dailyStore, refreshDaily, seasonStore, toast, unreadStore, walletStore } from '../lib/app';
-import { friendlyError } from '../lib/errors';
-import { fmtCountdown, fmtPoints } from '../lib/format';
+import { logout, useSession } from '../lib/api';
+import { claimDaily, dailyStore, seasonStore, unreadStore, walletStore } from '../lib/app';
+import { fmtCountdown } from '../lib/format';
 import { useNow, useStore } from '../lib/hooks';
 import { Link, useLocation } from '../lib/router';
-import { Avatar, Logo, ProviderIcon } from './ui';
+import { Avatar, Logo, SignInButtons } from './ui';
 import { LifesaverBuoyButton } from './Lifesaver';
 
 type TabIconName = 'races' | 'play' | 'bets' | 'wallet' | 'ranks' | 'more';
 
-const NAV: {
-  to: string;
-  label: string;
-  testId: string;
-  match: (path: string) => boolean;
-  tab?: { id: string; label: string; icon: TabIconName };
-}[] = [
-  {
-    to: '/',
-    label: 'Races',
-    testId: 'nav-races',
-    match: (path) => path === '/' || path === '/results' || path.startsWith('/races'),
-    tab: { id: 'races', label: 'Races', icon: 'races' },
-  },
-  {
-    to: '/play',
-    label: 'Play',
-    testId: 'nav-play',
-    match: (path) => path.startsWith('/play'),
-    tab: { id: 'play', label: 'Play', icon: 'play' },
-  },
-  {
-    to: '/bets',
-    label: 'My bets',
-    testId: 'nav-bets',
-    match: (path) => path.startsWith('/bets'),
-    tab: { id: 'bets', label: 'My bets', icon: 'bets' },
-  },
-  {
-    to: '/wallet',
-    label: 'Wallet',
-    testId: 'nav-wallet',
-    match: (path) => path.startsWith('/wallet'),
-    tab: { id: 'wallet', label: 'Wallet', icon: 'wallet' },
-  },
-  {
-    to: '/leaderboards',
-    label: 'Leaderboards',
-    testId: 'nav-leaderboards',
-    match: (path) => path.startsWith('/leaderboards'),
-    tab: { id: 'leaderboards', label: 'Ranks', icon: 'ranks' },
-  },
-  { to: '/animals', label: 'Animals', testId: 'nav-animals', match: (path) => path.startsWith('/animals') },
-  { to: '/venues', label: 'Venues', testId: 'nav-venues', match: (path) => path.startsWith('/venues') },
+type NavItem = { id: string; to: string; label: string; icon?: TabIconName; short?: string };
+
+const NAV: NavItem[] = [
+  { id: 'races', to: '/', label: 'Races', icon: 'races' },
+  { id: 'play', to: '/play', label: 'Play', icon: 'play' },
+  { id: 'bets', to: '/bets', label: 'My bets', icon: 'bets' },
+  { id: 'wallet', to: '/wallet', label: 'Wallet', icon: 'wallet' },
+  { id: 'leaderboards', to: '/leaderboards', label: 'Leaderboards', icon: 'ranks', short: 'Ranks' },
+  { id: 'animals', to: '/animals', label: 'Animals' },
+  { id: 'venues', to: '/venues', label: 'Venues' },
 ];
+
+const matches = ({ to }: NavItem, path: string) =>
+  to === '/' ? path === '/' || path === '/results' || path.startsWith('/races') : path.startsWith(to);
 
 const TAB_ICON: Record<TabIconName, string> = {
   races: 'M5 21V4h11l-2 4 2 4H5',
@@ -92,18 +60,21 @@ function TabBar({
 }) {
   return (
     <nav className="tabbar" aria-label="Sections">
-      {NAV.filter((item) => item.tab).map((item) => (
-        <Link
-          key={item.to}
-          to={item.to}
-          data-testid={`tab-${item.tab!.id}`}
-          className={!menuOpen && item.match(path) ? 'active' : ''}
-          aria-current={item.match(path) ? 'page' : undefined}
-        >
-          <TabIcon name={item.tab!.icon} />
-          <span>{item.tab!.label}</span>
-        </Link>
-      ))}
+      {NAV.map(
+        (item) =>
+          item.icon && (
+            <Link
+              key={item.to}
+              to={item.to}
+              data-testid={`tab-${item.id}`}
+              className={!menuOpen && matches(item, path) ? 'active' : ''}
+              aria-current={matches(item, path) ? 'page' : undefined}
+            >
+              <TabIcon name={item.icon} />
+              <span>{item.short ?? item.label}</span>
+            </Link>
+          ),
+      )}
       <button
         type="button"
         data-testid="tab-more"
@@ -125,23 +96,8 @@ function DailyRewardButton() {
   const [busy, setBusy] = useState(false);
   const claim = async () => {
     setBusy(true);
-    try {
-      const result = await api<{ amount: number; balance: number; streak?: number }>('/v1/me/rewards/daily', {
-        method: 'POST',
-      });
-      walletStore.set((wallet) => (wallet ? { ...wallet, balance: result.balance } : wallet));
-      dailyStore.set((d) => (d ? { ...d, claimable: false, streak: result.streak ?? d.streak + 1 } : d));
-      toast(
-        `Daily reward: +${fmtPoints(result.amount)} pts${result.streak ? ` · ${result.streak}-day streak` : ''}`,
-        'success',
-      );
-      void refreshDaily();
-    } catch (error) {
-      toast(friendlyError(error), 'error');
-      void refreshDaily();
-    } finally {
-      setBusy(false);
-    }
+    await claimDaily();
+    setBusy(false);
   };
   const claimable = Boolean(daily?.claimable);
   const label = !daily ? 'Daily' : claimable ? `+${daily.amount}` : fmtCountdown(Date.parse(daily.nextClaimAt) - now);
@@ -186,7 +142,7 @@ export function Header() {
     return () => window.removeEventListener('keydown', onKey);
   }, [open]);
   const user = session.user;
-  const moreActive = !NAV.some((item) => item.tab && item.match(path));
+  const moreActive = !NAV.some((item) => item.icon && matches(item, path));
   return (
     <>
       <header className="header">
@@ -215,8 +171,8 @@ export function Header() {
             <Link
               key={item.to}
               to={item.to}
-              data-testid={item.testId}
-              className={`${item.match(path) ? 'active' : ''}${item.tab ? ' tabbed' : ''}`}
+              data-testid={`nav-${item.id}`}
+              className={`${matches(item, path) ? 'active' : ''}${item.icon ? ' tabbed' : ''}`}
             >
               {item.label}
             </Link>
@@ -316,14 +272,7 @@ export function Header() {
             </>
           ) : session.status === 'loading' ? null : (
             <div className="signin">
-              <button className="btn small provider-btn" data-testid="login-google" onClick={() => login('google')}>
-                <ProviderIcon provider="google" />
-                <span className="hide-sm">Google</span>
-              </button>
-              <button className="btn small provider-btn" data-testid="login-github" onClick={() => login('github')}>
-                <ProviderIcon provider="github" />
-                <span className="hide-sm">GitHub</span>
-              </button>
+              <SignInButtons small compact />
             </div>
           )}
         </div>

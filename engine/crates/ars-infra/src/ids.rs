@@ -12,14 +12,14 @@ pub fn uuid_v4() -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let text = hex::encode(bytes);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &text[0..8],
+    [
+        &text[..8],
         &text[8..12],
         &text[12..16],
         &text[16..20],
-        &text[20..32]
-    )
+        &text[20..],
+    ]
+    .join("-")
 }
 
 pub fn entrant_wire_id(entrant_number: i32) -> String {

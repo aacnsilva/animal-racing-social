@@ -5,6 +5,7 @@ import { entrantKey } from '../lib/ids.ts';
 import { getJson, setJson, type Redis } from '../lib/redis.ts';
 import { cashOutAmount, harvilleProbability } from '../domain/pricing.ts';
 import { readPrice } from './prices.ts';
+import { liveTick } from './races.ts';
 
 export type LegRow = {
   leg_no: number;
@@ -20,11 +21,6 @@ export type LegRow = {
 export type CashOutValue =
   | { ok: true; amount: number; versions: Record<string, number>; live: boolean; tick: number | null; tickMs: number }
   | { ok: false; reason: 'MARKET_SUSPENDED' | 'NOT_CASHABLE' };
-
-async function raceTick(redis: Redis, raceId: string): Promise<number | null> {
-  const state = await getJson<{ tick: number; status: string }>(redis, `race:${raceId}:state`);
-  return state && state.status === 'LIVE' ? state.tick : null;
-}
 
 export async function cashOutValue(
   redis: Redis,
@@ -78,7 +74,7 @@ export async function cashOutValue(
     }
     if (market.race_status === 'LIVE') {
       live = true;
-      tick = (await raceTick(redis, leg.race_id)) ?? tick;
+      tick = (await liveTick(redis, leg.race_id)) ?? tick;
     }
   }
   return {
@@ -110,18 +106,11 @@ export async function issueQuote(
   const value = await cashOutValue(redis, db, bet.stake, legs);
   if (!value.ok) return value;
   const quoteId = randomUUID();
+  const { ok: _ok, ...stored } = value;
   await setJson(
     redis,
     `cashout:quote:${quoteId}`,
-    {
-      betId: bet.betId,
-      userId: bet.userId,
-      amount: value.amount,
-      versions: value.versions,
-      live: value.live,
-      tick: value.tick,
-      tickMs: value.tickMs,
-    } satisfies StoredQuote,
+    { betId: bet.betId, userId: bet.userId, ...stored } satisfies StoredQuote,
     60,
   );
   const priceVersion = Math.max(0, ...Object.values(value.versions));

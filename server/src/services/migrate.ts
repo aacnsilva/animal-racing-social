@@ -26,41 +26,8 @@ export const SERVICE_ROLES = [
   'ars_monitor',
 ];
 
-type VenueSeed = {
-  id: string;
-  version: number;
-  name: string;
-  class: string;
-  surface: string;
-  lanes: number;
-  lapLength: number;
-  lapsRange: [number, number];
-  segments: unknown;
-  assets: unknown;
-  description: string;
-};
-
-type SpeciesSeed = {
-  species: string;
-  habitat: string;
-  maxCareerDays: number;
-  lifeStages: unknown;
-  ageCurve: unknown;
-  retireThreshold: number;
-  targetPoolSize: number;
-  baseRanges: unknown;
-};
-
-type ProgrammeSeed = {
-  racesPerHour: number;
-  classMix: unknown;
-  speciesRotation: string[];
-  horizonHours: number;
-  recoveryMinutes: unknown;
-};
-
-function readShared(file: string): string {
-  return readFileSync(join(sharedDir, file), 'utf8');
+function readShared(file: string) {
+  return JSON.parse(readFileSync(join(sharedDir, file), 'utf8'));
 }
 
 async function migrateSchema(client: Client): Promise<void> {
@@ -105,8 +72,7 @@ async function migrateSchema(client: Client): Promise<void> {
 }
 
 async function seed(client: Client): Promise<void> {
-  const venues: VenueSeed[] = JSON.parse(readShared('venues.json'));
-  for (const venue of venues) {
+  for (const venue of readShared('venues.json')) {
     await client.query(
       `INSERT INTO racing.venues (venue_id, version, name, race_class, surface, lanes, lap_length, laps_min, laps_max, segments, assets, description)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING`,
@@ -126,10 +92,8 @@ async function seed(client: Client): Promise<void> {
       ],
     );
   }
-  const paramsPath = join(sharedDir, 'engine-params.json');
-  const params = existsSync(paramsPath) ? JSON.parse(readFileSync(paramsPath, 'utf8')) : { species: {} };
-  const speciesSeeds: SpeciesSeed[] = JSON.parse(readShared('species.json'));
-  for (const species of speciesSeeds) {
+  const params = existsSync(join(sharedDir, 'engine-params.json')) ? readShared('engine-params.json') : { species: {} };
+  for (const species of readShared('species.json')) {
     const affinity = params.species?.[species.species] ?? {};
     await client.query(
       `INSERT INTO stable.species (species, max_career_days, life_stages, age_curve, surface_affinity, segment_affinity, retire_threshold, target_pool_size, base_ranges, habitat)
@@ -151,15 +115,14 @@ async function seed(client: Client): Promise<void> {
       ],
     );
   }
-  const templates: Record<string, { markets: unknown[] }> = JSON.parse(readShared('market-templates.json'));
-  for (const [raceClass, definition] of Object.entries(templates)) {
+  for (const [raceClass, definition] of Object.entries(readShared('market-templates.json'))) {
     await client.query(
       `INSERT INTO market.market_templates (race_class, version, definition, is_active, created_by)
        SELECT $1, 1, $2, true, 0 WHERE NOT EXISTS (SELECT 1 FROM market.market_templates WHERE race_class = $1)`,
       [raceClass, JSON.stringify(definition)],
     );
   }
-  const programme: ProgrammeSeed = JSON.parse(readShared('programme.json'));
+  const programme = readShared('programme.json');
   await client.query(
     `INSERT INTO racing.programme (version, races_per_hour, class_mix, species_rotation, horizon_hours, recovery_minutes, effective_from, created_by)
      SELECT 1, $1, $2, $3, $4, $5, now(), 0 WHERE NOT EXISTS (SELECT 1 FROM racing.programme)`,

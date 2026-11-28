@@ -8,6 +8,7 @@ pub mod ids;
 pub mod kafka;
 pub mod redis_store;
 pub mod sealing;
+pub mod service;
 pub mod telemetry;
 pub mod time;
 

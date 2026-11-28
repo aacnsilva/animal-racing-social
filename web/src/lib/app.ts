@@ -1,4 +1,6 @@
 import { api, sessionStore } from './api';
+import { friendlyError } from './errors';
+import { fmtPoints } from './format';
 import { createStore } from './hooks';
 import type { Bet, DailyReward, Lifesaver, Notification, Page, Season, Wallet } from './types';
 
@@ -64,6 +66,27 @@ export async function refreshDaily(): Promise<void> {
     dailyStore.set(await api<DailyReward>('/v1/me/rewards/daily'));
   } catch {
     return;
+  }
+}
+
+export async function claimDaily(): Promise<boolean> {
+  try {
+    const result = await api<{ amount: number; balance: number; streak?: number }>('/v1/me/rewards/daily', {
+      method: 'POST',
+    });
+    walletStore.set((wallet) => (wallet ? { ...wallet, balance: result.balance } : wallet));
+    dailyStore.set((d) => (d ? { ...d, claimable: false, streak: result.streak ?? d.streak + 1 } : d));
+    toast(
+      `Daily reward: +${fmtPoints(result.amount)} pts${result.streak ? ` · ${result.streak}-day streak` : ''}`,
+      'success',
+    );
+    refreshWallet();
+    return true;
+  } catch (error) {
+    toast(friendlyError(error), 'error');
+    return false;
+  } finally {
+    await refreshDaily();
   }
 }
 

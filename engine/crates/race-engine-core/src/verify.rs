@@ -44,6 +44,12 @@ pub fn inputs_from_script(script: &RaceScript) -> RaceInputs {
     }
 }
 
+fn mismatch(reason: impl std::fmt::Display) -> Verification {
+    Verification::Mismatch {
+        reason: reason.to_string(),
+    }
+}
+
 pub fn verify(
     params: &LoadedParams,
     venue: &Venue,
@@ -61,15 +67,11 @@ pub fn verify(
                 script_hash: sealed.script_hash,
             }
         }
-        Ok(sealed) => Verification::Mismatch {
-            reason: format!(
-                "scriptHash {} != expected {}",
-                sealed.script_hash, expected_script_hash
-            ),
-        },
-        Err(err) => Verification::Mismatch {
-            reason: err.to_string(),
-        },
+        Ok(sealed) => mismatch(format!(
+            "scriptHash {} != expected {expected_script_hash}",
+            sealed.script_hash
+        )),
+        Err(err) => mismatch(err),
     }
 }
 
@@ -80,36 +82,29 @@ pub fn verify_script_bytes(
 ) -> Verification {
     let script = match RaceScript::from_json_bytes(script_bytes) {
         Ok(script) => script,
-        Err(err) => {
-            return Verification::Mismatch {
-                reason: err.to_string(),
-            };
-        }
+        Err(err) => return mismatch(err),
     };
     if script.params_hash != params.hash {
-        return Verification::Mismatch {
-            reason: format!(
-                "paramsHash {} does not match the params used ({})",
-                script.params_hash, params.hash
-            ),
-        };
+        return mismatch(format!(
+            "paramsHash {} does not match the params used ({})",
+            script.params_hash, params.hash
+        ));
     }
-    if script.track.venue_id != venue.id || script.track.venue_version != venue.version {
-        return Verification::Mismatch {
-            reason: format!(
-                "script venue {}@{} differs from {}@{}",
-                script.track.venue_id, script.track.venue_version, venue.id, venue.version
-            ),
-        };
+    let track = &script.track;
+    if track.venue_id != venue.id || track.venue_version != venue.version {
+        return mismatch(format!(
+            "script venue {}@{} differs from {}@{}",
+            track.venue_id, track.venue_version, venue.id, venue.version
+        ));
     }
-    let seed = match parse_seed(&script.seed) {
-        Ok(seed) => seed,
-        Err(err) => {
-            return Verification::Mismatch {
-                reason: err.to_string(),
-            };
-        }
-    };
-    let inputs = inputs_from_script(&script);
-    verify(params, venue, &inputs, &seed, &sha256_hex(script_bytes))
+    match parse_seed(&script.seed) {
+        Ok(seed) => verify(
+            params,
+            venue,
+            &inputs_from_script(&script),
+            &seed,
+            &sha256_hex(script_bytes),
+        ),
+        Err(err) => mismatch(err),
+    }
 }

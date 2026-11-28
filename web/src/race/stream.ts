@@ -2,11 +2,11 @@ import { publishBet, publishCashoutRejected, refreshWallet, toast, unreadStore }
 import type { Bet, Market, Notification, Race, RaceTick, Selection, TickEvent } from '../lib/types';
 import { notificationText, str } from '../lib/notifications';
 
-export type CashoutLive = { amount: number; quoteId: string; expiresAtTick: number | null; at: number };
+type CashoutLive = { amount: number; quoteId: string; expiresAtTick: number | null; at: number };
 export type FeedItem = { seq: number; tick: number; event: TickEvent };
 export type Connection = 'connecting' | 'open' | 'reconnecting';
 
-export type RaceStreamState = {
+type RaceStreamState = {
   race: Race | null;
   tick: RaceTick | null;
   markets: Market[];
@@ -16,7 +16,7 @@ export type RaceStreamState = {
   connection: Connection;
   snapshotSeq: number;
   resultVersion: number;
-  lastLap: { lap: number; leaderEntrantId: string; standings: string[] } | null;
+  lastLap: StreamEvents['race.lap'] | null;
 };
 
 type TickListener = (tick: RaceTick | null, kind: 'snapshot' | 'tick') => void;
@@ -48,7 +48,7 @@ type StreamEvents = {
   notification: { notification: Notification; unreadCount: number | null };
 };
 
-export function sortMarkets(markets: Market[]): Market[] {
+function sortMarkets(markets: Market[]): Market[] {
   return markets.toSorted((a, b) => (TYPE_ORDER[a.type] ?? 9) - (TYPE_ORDER[b.type] ?? 9) || paramKey(a) - paramKey(b));
 }
 
@@ -172,22 +172,14 @@ export class RaceStream {
         handler(data);
       });
     };
-    on('snapshot', (data: { race: Race; tick: RaceTick | null; markets: Market[]; myBets: Bet[] }) =>
-      this.onSnapshot(data),
-    );
-    on('race.lifecycle', (data: { status: Race['status']; at: string; order?: string[]; reason?: string }) =>
-      this.onLifecycle(data),
-    );
-    on('race.tick', (data: RaceTick) => this.onRaceTick(data));
-    on('race.lap', (data: { lap: number; leaderEntrantId: string; standings: string[] }) =>
-      this.set({ lastLap: data }),
-    );
-    on('market.opened', (data: Market) => this.onMarketOpened(data));
-    on('market.price', (data: { marketId: string; priceVersion: number; tick: number; selections: Selection[] }) =>
-      this.onPrice(data),
-    );
-    on('market.suspended', (data: { marketId: string }) => this.patchMarket(data.marketId, { status: 'SUSPENDED' }));
-    on('market.resumed', (data: { marketId: string; priceVersion?: number }) =>
+    on('snapshot', (data) => this.onSnapshot(data));
+    on('race.lifecycle', (data) => this.onLifecycle(data));
+    on('race.tick', (data) => this.onRaceTick(data));
+    on('race.lap', (data) => this.set({ lastLap: data }));
+    on('market.opened', (data) => this.onMarketOpened(data));
+    on('market.price', (data) => this.onPrice(data));
+    on('market.suspended', (data) => this.patchMarket(data.marketId, { status: 'SUSPENDED' }));
+    on('market.resumed', (data) =>
       this.patchMarket(
         data.marketId,
         data.priceVersion
@@ -198,23 +190,23 @@ export class RaceStream {
           : { status: 'OPEN' },
       ),
     );
-    on('market.closed', (data: { marketId: string }) => this.patchMarket(data.marketId, { status: 'CLOSED' }));
-    on('market.resulted', (data: { marketId: string; winning: string[]; order: string[] }) => {
+    on('market.closed', (data) => this.patchMarket(data.marketId, { status: 'CLOSED' }));
+    on('market.resulted', (data) => {
       this.patchMarket(data.marketId, {
         status: 'RESULTED',
         result: { winning: data.winning ?? [], order: data.order ?? [] },
       });
       this.set({ resultVersion: this.state.resultVersion + 1 });
     });
-    on('market.voided', (data: { marketId: string }) => this.patchMarket(data.marketId, { status: 'VOID' }));
-    on('bet.updated', (bet: Bet) => {
+    on('market.voided', (data) => this.patchMarket(data.marketId, { status: 'VOID' }));
+    on('bet.updated', (bet) => {
       this.upsertBet(bet);
       publishBet(bet);
     });
-    on('cashout.updated', (data: { betId: string; amount: number; quoteId: string; expiresAtTick: number | null }) => {
+    on('cashout.updated', (data) => {
       this.set({ cashouts: { ...this.state.cashouts, [data.betId]: { ...data, at: Date.now() } } });
     });
-    on('notification', (data: { notification: Notification; unreadCount: number | null }) => {
+    on('notification', (data) => {
       if (typeof data.unreadCount === 'number') unreadStore.set(data.unreadCount);
       else unreadStore.set((n) => n + 1);
       toast(
@@ -237,7 +229,7 @@ export class RaceStream {
     return this.state.markets.find((market) => market.id === id);
   }
 
-  private onSnapshot(data: { race: Race; tick: RaceTick | null; markets: Market[]; myBets: Bet[] }): void {
+  private onSnapshot(data: StreamEvents['snapshot']): void {
     this.attempt = 0;
     const feed: FeedItem[] = (data.tick?.events ?? []).map((event) => ({
       seq: ++this.feedSeq,
@@ -259,7 +251,7 @@ export class RaceStream {
     for (const listener of this.tickListeners) listener(data.tick, 'snapshot');
   }
 
-  private onLifecycle(data: { status: Race['status']; at: string; order?: string[]; reason?: string }): void {
+  private onLifecycle(data: StreamEvents['race.lifecycle']): void {
     const race = this.state.race;
     if (!race) return;
     const next: Race = { ...race, status: data.status };
@@ -298,7 +290,7 @@ export class RaceStream {
     this.set({ markets: sortMarkets([...others, market]) });
   }
 
-  private onPrice(data: { marketId: string; priceVersion: number; selections: Selection[] }): void {
+  private onPrice(data: StreamEvents['market.price']): void {
     const market = this.marketById(data.marketId);
     if (!market || data.priceVersion < market.priceVersion) return;
     this.patchMarket(data.marketId, {

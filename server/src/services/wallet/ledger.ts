@@ -28,23 +28,25 @@ async function lockWallet(client: Client, userId: string, seasonId: string): Pro
   return row ? { balance: Number(row.balance), openStake: Number(row.open_stake) } : null;
 }
 
-async function appendEntry(
-  client: Client,
-  userId: string,
-  seasonId: string,
-  type: LedgerType,
-  amount: number,
-  refId: string,
-  after: WalletState,
-  note: string | null = null,
-): Promise<boolean> {
+type Change = {
+  userId: string;
+  seasonId: string;
+  type: LedgerType;
+  refId: string;
+  balanceDelta: number;
+  openStakeDelta?: number;
+  note?: string;
+};
+
+async function appendEntry(client: Client, change: Change, after: WalletState): Promise<void> {
+  const { userId, seasonId, type, refId } = change;
   const entryId = newId(shardOf(userId));
   const inserted = await client.query(
     `INSERT INTO wallet.ledger_entries (user_id, entry_id, season_id, type, amount, ref_id, balance_after, note)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, type, ref_id) DO NOTHING`,
-    [userId, entryId, seasonId, type, amount, refId, after.balance, note],
+    [userId, entryId, seasonId, type, change.balanceDelta, refId, after.balance, change.note ?? null],
   );
-  if (inserted.rowCount === 0) return false;
+  if (inserted.rowCount === 0) return;
   instruments.ledgerEntries().add(1, { type });
   await enqueue(
     client,
@@ -56,13 +58,12 @@ async function appendEntry(
       userId,
       seasonId,
       type,
-      amount: String(amount),
+      amount: String(change.balanceDelta),
       refId,
       balanceAfter: String(after.balance),
       openStakeAfter: String(after.openStake),
     }),
   );
-  return true;
 }
 
 export async function ensureWallet(client: Client, userId: string, seasonId: string): Promise<WalletState> {
@@ -77,22 +78,12 @@ export async function ensureWallet(client: Client, userId: string, seasonId: str
   );
   const state = await lockWallet(client, userId, seasonId);
   if (!state) throw new Error('wallet vanished');
-  if (inserted.rowCount === 1) await appendEntry(client, userId, seasonId, 'SEASON_GRANT', grant, seasonId, state);
+  const grantEntry = { userId, seasonId, type: 'SEASON_GRANT' as const, refId: seasonId, balanceDelta: grant };
+  if (inserted.rowCount === 1) await appendEntry(client, grantEntry, state);
   return state;
 }
 
-export async function applyChange(
-  client: Client,
-  change: {
-    userId: string;
-    seasonId: string;
-    type: LedgerType;
-    refId: string;
-    balanceDelta: number;
-    openStakeDelta: number;
-    note?: string;
-  },
-): Promise<{ applied: boolean; state: WalletState }> {
+export async function applyChange(client: Client, change: Change): Promise<{ applied: boolean; state: WalletState }> {
   const current = await ensureWallet(client, change.userId, change.seasonId);
   const duplicate = await one(
     client,
@@ -100,23 +91,17 @@ export async function applyChange(
     [change.userId, change.type, change.refId],
   );
   if (duplicate) return { applied: false, state: current };
-  const next = { balance: current.balance + change.balanceDelta, openStake: current.openStake + change.openStakeDelta };
+  const next = {
+    balance: current.balance + change.balanceDelta,
+    openStake: current.openStake + (change.openStakeDelta ?? 0),
+  };
   if (next.balance < 0) throw new ApiError(409, 'INSUFFICIENT_FUNDS', 'Not enough points');
   if (next.openStake < 0) throw new Error(`open stake would go negative for ${change.userId}`);
   await client.query(
     'UPDATE wallet.wallets SET balance = $3, open_stake = $4, updated_at = now() WHERE user_id = $1 AND season_id = $2',
     [change.userId, change.seasonId, next.balance, next.openStake],
   );
-  await appendEntry(
-    client,
-    change.userId,
-    change.seasonId,
-    change.type,
-    change.balanceDelta,
-    change.refId,
-    next,
-    change.note ?? null,
-  );
+  await appendEntry(client, change, next);
   return { applied: true, state: next };
 }
 

@@ -1,7 +1,7 @@
 import { Client } from 'pg';
 import type { Producer } from 'kafkajs';
 import { env } from './config.ts';
-import type { Pool, Queryable } from './db.ts';
+import { tx, type Pool, type Queryable } from './db.ts';
 import { encodeEnvelope, typeName, type Payload } from './kafka.ts';
 import { errorFields, log } from './log.ts';
 import {
@@ -29,10 +29,8 @@ export async function enqueue(
   key: string,
   body: Payload,
 ): Promise<void> {
-  await db.query(
-    `INSERT INTO ${schema}.outbox (topic, msg_key, event_type, payload, headers) VALUES ($1, $2, $3, $4, $5)`,
-    [topic, key, typeName(body.$case), encodeEnvelope(body), JSON.stringify(tracing() ? injectHeaders() : {})],
-  );
+  const headers = tracing() ? injectHeaders() : {};
+  await enqueueRaw(db, schema, topic, key, typeName(body.$case), encodeEnvelope(body), headers);
 }
 
 export async function enqueueRaw(
@@ -74,54 +72,42 @@ function producerSpan(row: OutboxRow): Span | null {
 }
 
 async function drain(pool: Pool, schema: OutboxSchema, producer: Producer): Promise<number> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  return tx(pool, async (client) => {
     const lock = await client.query('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked', [`outbox_${schema}`]);
-    if (!lock.rows[0].locked) {
-      await client.query('ROLLBACK');
-      return 0;
-    }
+    if (!lock.rows[0].locked) return 0;
     const { rows } = await client.query<OutboxRow>(
       `SELECT outbox_id, topic, msg_key, event_type, payload, headers FROM ${schema}.outbox WHERE published_at IS NULL ORDER BY outbox_id LIMIT ${BATCH}`,
     );
-    if (rows.length > 0) {
-      const spans: Span[] = [];
-      const byTopic = new Map<string, { key: string; value: Buffer; headers?: Record<string, string> }[]>();
-      for (const row of rows) {
-        const span = producerSpan(row);
-        if (span) spans.push(span);
-        const list = byTopic.get(row.topic) ?? [];
-        list.push({
-          key: row.msg_key,
-          value: row.payload,
-          ...(span ? { headers: injectHeaders(spanContext(span)) } : {}),
-        });
-        byTopic.set(row.topic, list);
-      }
-      try {
-        await producer.sendBatch({
-          acks: -1,
-          topicMessages: [...byTopic].map(([topic, messages]) => ({ topic, messages })),
-        });
-      } catch (error) {
-        for (const span of spans) failSpan(span, error);
-        throw error;
-      } finally {
-        for (const span of spans) span.end();
-      }
-      await client.query(`UPDATE ${schema}.outbox SET published_at = now() WHERE outbox_id = ANY($1)`, [
-        rows.map((r) => r.outbox_id),
-      ]);
+    if (rows.length === 0) return 0;
+    const spans: Span[] = [];
+    const byTopic = new Map<string, { key: string; value: Buffer; headers?: Record<string, string> }[]>();
+    for (const row of rows) {
+      const span = producerSpan(row);
+      if (span) spans.push(span);
+      const list = byTopic.get(row.topic) ?? [];
+      list.push({
+        key: row.msg_key,
+        value: row.payload,
+        ...(span ? { headers: injectHeaders(spanContext(span)) } : {}),
+      });
+      byTopic.set(row.topic, list);
     }
-    await client.query('COMMIT');
+    try {
+      await producer.sendBatch({
+        acks: -1,
+        topicMessages: [...byTopic].map(([topic, messages]) => ({ topic, messages })),
+      });
+    } catch (error) {
+      for (const span of spans) failSpan(span, error);
+      throw error;
+    } finally {
+      for (const span of spans) span.end();
+    }
+    await client.query(`UPDATE ${schema}.outbox SET published_at = now() WHERE outbox_id = ANY($1)`, [
+      rows.map((r) => r.outbox_id),
+    ]);
     return rows.length;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 async function outboxStats(pool: Pool, schemas: OutboxSchema[], expression: string) {

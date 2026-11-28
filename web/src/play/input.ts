@@ -35,10 +35,11 @@ export class Input {
   private held = { left: false, right: false, up: false, down: false, boost: false };
   private steer = 0;
   private stick: number | null = null;
-  private cleanup: (() => void)[] = [];
+  private abort = new AbortController();
 
   constructor(root: HTMLElement, touch: boolean) {
     this.autoThrottle = touch;
+    const { signal } = this.abort;
     const onKey = (down: boolean) => (event: KeyboardEvent) => {
       const action = KEYS[event.code];
       if (!action) return;
@@ -54,23 +55,13 @@ export class Input {
       this.stick = null;
       this.held = { left: false, right: false, up: false, down: false, boost: false };
     };
-    window.addEventListener('keydown', keydown);
-    window.addEventListener('keyup', keyup);
-    window.addEventListener('blur', blur);
-    this.cleanup.push(() => {
-      window.removeEventListener('keydown', keydown);
-      window.removeEventListener('keyup', keyup);
-      window.removeEventListener('blur', blur);
-    });
+    window.addEventListener('keydown', keydown, { signal });
+    window.addEventListener('keyup', keyup, { signal });
+    window.addEventListener('blur', blur, { signal });
     for (const type of ['selectstart', 'contextmenu', 'dblclick', 'gesturestart'])
-      root.addEventListener(type, guard, { passive: false });
+      root.addEventListener(type, guard, { passive: false, signal });
     const stage = root.querySelector<HTMLElement>('[data-hud="stage"]');
-    stage?.addEventListener('touchstart', guard, { passive: false });
-    this.cleanup.push(() => {
-      for (const type of ['selectstart', 'contextmenu', 'dblclick', 'gesturestart'])
-        root.removeEventListener(type, guard);
-      stage?.removeEventListener('touchstart', guard);
-    });
+    stage?.addEventListener('touchstart', guard, { passive: false, signal });
     const zone = root.querySelector<HTMLElement>('[data-stick]');
     if (zone) {
       let pointer: number | null = null;
@@ -113,24 +104,13 @@ export class Input {
         this.stick = null;
         place(null, null, 0);
       };
-      zone.addEventListener('pointerdown', down);
-      zone.addEventListener('pointermove', move);
-      zone.addEventListener('pointerup', up);
-      zone.addEventListener('pointercancel', up);
-      zone.addEventListener('lostpointercapture', up);
-      zone.addEventListener('touchstart', block, { passive: false });
-      zone.addEventListener('touchmove', block, { passive: false });
-      zone.addEventListener('contextmenu', block);
-      this.cleanup.push(() => {
-        zone.removeEventListener('pointerdown', down);
-        zone.removeEventListener('pointermove', move);
-        zone.removeEventListener('pointerup', up);
-        zone.removeEventListener('pointercancel', up);
-        zone.removeEventListener('lostpointercapture', up);
-        zone.removeEventListener('touchstart', block);
-        zone.removeEventListener('touchmove', block);
-        zone.removeEventListener('contextmenu', block);
-      });
+      zone.addEventListener('pointerdown', down, { signal });
+      zone.addEventListener('pointermove', move, { signal });
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const)
+        zone.addEventListener(type, up, { signal });
+      zone.addEventListener('touchstart', block, { passive: false, signal });
+      zone.addEventListener('touchmove', block, { passive: false, signal });
+      zone.addEventListener('contextmenu', block, { signal });
     }
     for (const button of root.querySelectorAll<HTMLElement>('[data-control]')) {
       const action = button.dataset.control;
@@ -143,22 +123,12 @@ export class Input {
       };
       const start = press(true);
       const end = press(false);
-      button.addEventListener('pointerdown', start);
-      button.addEventListener('pointerup', end);
-      button.addEventListener('pointercancel', end);
-      button.addEventListener('lostpointercapture', end);
-      button.addEventListener('contextmenu', block);
-      button.addEventListener('touchstart', block, { passive: false });
-      button.addEventListener('touchend', block, { passive: false });
-      this.cleanup.push(() => {
-        button.removeEventListener('pointerdown', start);
-        button.removeEventListener('pointerup', end);
-        button.removeEventListener('pointercancel', end);
-        button.removeEventListener('lostpointercapture', end);
-        button.removeEventListener('contextmenu', block);
-        button.removeEventListener('touchstart', block);
-        button.removeEventListener('touchend', block);
-      });
+      button.addEventListener('pointerdown', start, { signal });
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const)
+        button.addEventListener(type, end, { signal });
+      button.addEventListener('contextmenu', block, { signal });
+      button.addEventListener('touchstart', block, { passive: false, signal });
+      button.addEventListener('touchend', block, { passive: false, signal });
     }
   }
 
@@ -181,6 +151,6 @@ export class Input {
   }
 
   dispose(): void {
-    for (const fn of this.cleanup) fn();
+    this.abort.abort();
   }
 }

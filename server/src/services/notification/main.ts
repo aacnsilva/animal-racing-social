@@ -1,6 +1,6 @@
 import { many, one, tx, type Client } from '../../lib/db.ts';
 import { newId, shardOf } from '../../lib/ids.ts';
-import { payload, payloadIn, runConsumer, Topics, type Payload } from '../../lib/kafka.ts';
+import { payload, Topics } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import { instruments } from '../../lib/instruments.ts';
@@ -93,126 +93,6 @@ async function betContext(runtime: Runtime, userId: string, betId: string): Prom
   return leg ? raceLabel(runtime, leg.race_id) : {};
 }
 
-async function onEvent(runtime: Runtime, envelope: { eventId: string; payload?: Payload | undefined }): Promise<void> {
-  const event = envelope.payload;
-  if (
-    !payloadIn(event, [
-      'betSettled',
-      'betRejected',
-      'betCashedOut',
-      'cashOutRejected',
-      'seasonEnding',
-      'seasonEnded',
-      'leaderboardMoved',
-      'ledgerEntryAppended',
-    ])
-  )
-    return;
-  switch (event.$case) {
-    case 'betSettled': {
-      const settled = event.value;
-      const context = await betContext(runtime, settled.userId, settled.betId);
-      await notifyOne(runtime, settled.userId, settledType(settled.outcome), `BET_SETTLED:${settled.betId}`, {
-        ...context,
-        betId: settled.betId,
-        outcome: settled.outcome,
-        payout: Number(settled.payout),
-        stake: Number(settled.stake),
-        betType: settled.betType,
-      });
-      break;
-    }
-    case 'betRejected': {
-      const rejected = event.value;
-      const context = await betContext(runtime, rejected.userId, rejected.betId);
-      await notifyOne(runtime, rejected.userId, 'BET_REJECTED', `BET_REJECTED:${rejected.betId}`, {
-        ...context,
-        betId: rejected.betId,
-        reason: rejected.reason,
-      });
-      break;
-    }
-    case 'betCashedOut': {
-      const cashed = event.value;
-      const context = await betContext(runtime, cashed.userId, cashed.betId);
-      await notifyOne(runtime, cashed.userId, 'CASHOUT_DONE', `CASHOUT_DONE:${cashed.betId}`, {
-        ...context,
-        betId: cashed.betId,
-        amount: Number(cashed.amount),
-      });
-      break;
-    }
-    case 'cashOutRejected': {
-      const rejected = event.value;
-      await notifyOne(runtime, rejected.userId, 'CASHOUT_REJECTED', `CASHOUT_REJECTED:${rejected.cashoutId}`, {
-        betId: rejected.betId,
-        reason: rejected.reason,
-      });
-      break;
-    }
-    case 'seasonEnding': {
-      const ending = event.value;
-      const users = await many(runtime.pool, 'SELECT user_id FROM wallet.wallets WHERE season_id = $1', [
-        ending.seasonId,
-      ]);
-      for (const user of users) {
-        await notifyOne(runtime, user.user_id, 'SEASON_ENDING', `SEASON_ENDING:${ending.seasonId}`, {
-          seasonId: ending.seasonId,
-          endsAt: ending.endsAt,
-        });
-      }
-      break;
-    }
-    case 'seasonEnded': {
-      const ended = event.value;
-      const ranks = await many(
-        runtime.pool,
-        `SELECT user_id, rank, score FROM season.season_results WHERE season_id = $1 AND board = 'balance'`,
-        [ended.seasonId],
-      );
-      const season = await one(runtime.pool, 'SELECT name FROM season.seasons WHERE season_id = $1', [ended.seasonId]);
-      for (const rank of ranks) {
-        await notifyOne(runtime, rank.user_id, 'SEASON_RESULT', `SEASON_RESULT:${ended.seasonId}`, {
-          seasonId: ended.seasonId,
-          seasonName: season?.name,
-          rank: rank.rank,
-          score: Number(rank.score),
-          participants: ranks.length,
-        });
-      }
-      break;
-    }
-    case 'ledgerEntryAppended': {
-      const entry = event.value;
-      const type = adminPointsNotification(entry.type);
-      if (!type) break;
-      const row = await one(
-        runtime.pool,
-        'SELECT note FROM wallet.ledger_entries WHERE user_id = $1 AND entry_id = $2',
-        [entry.userId, entry.entryId],
-      );
-      await notifyOne(runtime, entry.userId, type, `${type}:${entry.refId}`, {
-        amount: Math.abs(Number(entry.amount)),
-        balance: Number(entry.balanceAfter),
-        reason: row?.note ?? null,
-      });
-      break;
-    }
-    case 'leaderboardMoved': {
-      const moved = event.value;
-      await notifyOne(runtime, moved.userId, 'LEADERBOARD_MOVE', `LEADERBOARD_MOVE:${envelope.eventId}`, {
-        seasonId: moved.seasonId,
-        board: moved.board,
-        fromRank: moved.fromRank,
-        toRank: moved.toRank,
-        threshold: moved.threshold,
-        entered: moved.entered,
-      });
-      break;
-    }
-  }
-}
-
 async function raceStartingAlerts(runtime: Runtime): Promise<void> {
   const races = await many(
     runtime.pool,
@@ -272,14 +152,66 @@ export async function start(): Promise<void> {
   every(15_000, () => raceStartingAlerts(runtime), runtime, 'race starting alerts');
   every(5 * MINUTE_MS, () => dailyRewardAlerts(runtime), runtime, 'daily reward alerts');
   every(6 * HOUR_MS, () => retention(runtime), runtime, 'notification retention');
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'notification',
-      topics: [Topics.betEvents, Topics.seasonEvents, Topics.walletEvents],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: (envelope) => onEvent(runtime, envelope),
-    }),
-  );
+  const aboutBet = async (
+    bet: { userId: string; betId: string },
+    type: NotificationType,
+    prefix: string,
+    body: Record<string, unknown>,
+  ) => {
+    const context = await betContext(runtime, bet.userId, bet.betId);
+    await notifyOne(runtime, bet.userId, type, `${prefix}:${bet.betId}`, { ...context, betId: bet.betId, ...body });
+  };
+  await runtime.consume('notification', [Topics.betEvents, Topics.seasonEvents, Topics.walletEvents], {
+    betSettled: (settled) =>
+      aboutBet(settled, settledType(settled.outcome), 'BET_SETTLED', {
+        outcome: settled.outcome,
+        payout: Number(settled.payout),
+        stake: Number(settled.stake),
+        betType: settled.betType,
+      }),
+    betRejected: (rejected) => aboutBet(rejected, 'BET_REJECTED', 'BET_REJECTED', { reason: rejected.reason }),
+    betCashedOut: (cashed) => aboutBet(cashed, 'CASHOUT_DONE', 'CASHOUT_DONE', { amount: Number(cashed.amount) }),
+    cashOutRejected: ({ userId, cashoutId, betId, reason }) =>
+      notifyOne(runtime, userId, 'CASHOUT_REJECTED', `CASHOUT_REJECTED:${cashoutId}`, { betId, reason }),
+    seasonEnding: async (ending) => {
+      const users = await many(runtime.pool, 'SELECT user_id FROM wallet.wallets WHERE season_id = $1', [
+        ending.seasonId,
+      ]);
+      for (const user of users)
+        await notifyOne(runtime, user.user_id, 'SEASON_ENDING', `SEASON_ENDING:${ending.seasonId}`, { ...ending });
+    },
+    seasonEnded: async ({ seasonId }) => {
+      const ranks = await many(
+        runtime.pool,
+        `SELECT user_id, rank, score FROM season.season_results WHERE season_id = $1 AND board = 'balance'`,
+        [seasonId],
+      );
+      const season = await one(runtime.pool, 'SELECT name FROM season.seasons WHERE season_id = $1', [seasonId]);
+      for (const rank of ranks) {
+        await notifyOne(runtime, rank.user_id, 'SEASON_RESULT', `SEASON_RESULT:${seasonId}`, {
+          seasonId,
+          seasonName: season?.name,
+          rank: rank.rank,
+          score: Number(rank.score),
+          participants: ranks.length,
+        });
+      }
+    },
+    ledgerEntryAppended: async (entry) => {
+      const type = adminPointsNotification(entry.type);
+      if (!type) return;
+      const row = await one(
+        runtime.pool,
+        'SELECT note FROM wallet.ledger_entries WHERE user_id = $1 AND entry_id = $2',
+        [entry.userId, entry.entryId],
+      );
+      await notifyOne(runtime, entry.userId, type, `${type}:${entry.refId}`, {
+        amount: Math.abs(Number(entry.amount)),
+        balance: Number(entry.balanceAfter),
+        reason: row?.note ?? null,
+      });
+    },
+    leaderboardMoved: ({ userId, ...moved }, envelope) =>
+      notifyOne(runtime, userId, 'LEADERBOARD_MOVE', `LEADERBOARD_MOVE:${envelope.eventId}`, moved),
+  });
 }

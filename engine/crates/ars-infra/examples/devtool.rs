@@ -1,3 +1,9 @@
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "devtool reports progress on stdout and fatal errors on stderr"
+)]
+
 use std::time::{Duration, SystemTime};
 
 use ars_infra::kafka::{MARKET_EVENTS, Producer, RACE_COMMANDS, RACE_LIFECYCLE, RACE_TICKS};
@@ -50,11 +56,9 @@ async fn pick_entrants(client: &Client, species: &str, field: i64) -> Res<Vec<En
         .await
         .context("animals")?;
     let mut lanes: Vec<u32> = (1..=10).collect();
-    let mut seed = ars_infra::ids::random_bytes::<16>();
+    let seed = ars_infra::ids::random_bytes::<16>();
     for index in (1..lanes.len()).rev() {
-        let pick = seed[index] as usize % (index + 1);
-        lanes.swap(index, pick);
-        seed[index] = 0;
+        lanes.swap(index, seed[index] as usize % (index + 1));
     }
     Ok(animals
         .iter()
@@ -75,20 +79,32 @@ async fn pick_entrants(client: &Client, species: &str, field: i64) -> Res<Vec<En
         .collect())
 }
 
-fn wire_entrant(entrant: &EntrantInfo) -> serde_json::Value {
+fn stats_json(entrant: &EntrantInfo) -> serde_json::Value {
     let stats = entrant.stats.unwrap_or_default();
+    serde_json::json!({ "velocity": stats.velocity, "stamina": stats.stamina, "acceleration": stats.acceleration, "consistency": stats.consistency })
+}
+
+fn wire_entrant(entrant: &EntrantInfo) -> serde_json::Value {
     serde_json::json!({
         "entrantId": entrant.entrant_id, "animalId": entrant.animal_id.to_string(), "lane": entrant.lane,
-        "temperament": entrant.temperament,
-        "stats": { "velocity": stats.velocity, "stamina": stats.stamina, "acceleration": stats.acceleration, "consistency": stats.consistency }
+        "temperament": entrant.temperament, "stats": stats_json(entrant)
     })
+}
+
+fn entrant_number(entrant_id: &str) -> i32 {
+    entrant_id[1..].parse().unwrap_or(0)
+}
+
+async fn publish(producer: &Producer, topic: &str, race_id: i64, payload: Payload) -> Res<()> {
+    producer
+        .publish_payload(topic, &race_id.to_string(), payload)
+        .await
 }
 
 async fn insert_entrants(client: &Client, race_id: i64, entrants: &[EntrantInfo]) -> Res<()> {
     for entrant in entrants {
-        let stats = entrant.stats.unwrap_or_default();
-        let snapshot = serde_json::json!({ "velocity": stats.velocity, "stamina": stats.stamina, "acceleration": stats.acceleration, "consistency": stats.consistency });
-        let number: i32 = entrant.entrant_id[1..].parse().unwrap_or(0);
+        let snapshot = stats_json(entrant);
+        let number = entrant_number(&entrant.entrant_id);
         let lane = i32::try_from(entrant.lane).context("lane")?;
         client
             .execute(
@@ -126,7 +142,6 @@ struct MarketRace<'a> {
     wire_entrants: &'a [serde_json::Value],
 }
 
-#[expect(clippy::print_stdout, reason = "devtool reports progress on stdout")]
 async fn open_markets(
     client: &Client,
     producer: &Producer,
@@ -175,7 +190,7 @@ async fn open_markets(
                 })
                 .collect()
         });
-        let opened = MarketOpened {
+        let opened = Payload::MarketOpened(MarketOpened {
             market_id,
             race_id,
             r#type: (*kind).to_string(),
@@ -183,14 +198,8 @@ async fn open_markets(
             selections,
             price_version: 1,
             closes_at_lap: None,
-        };
-        producer
-            .publish_payload(
-                MARKET_EVENTS,
-                &race_id.to_string(),
-                Payload::MarketOpened(opened),
-            )
-            .await?;
+        });
+        publish(producer, MARKET_EVENTS, race_id, opened).await?;
     }
     Ok(())
 }
@@ -214,7 +223,7 @@ async fn insert_selections(
             .unwrap_or_default()
             .to_string();
         let selection_id = market_id * 100 + i64::try_from(position).context("position")? + 1;
-        let number: i32 = entrant_id[1..].parse().unwrap_or(0);
+        let number = entrant_number(&entrant_id);
         let price = selection["price"].as_f64().unwrap_or(1.01);
         let probability = selection["probability"].as_f64().unwrap_or(0.0);
         client
@@ -235,7 +244,6 @@ async fn insert_selections(
     Ok(selections)
 }
 
-#[expect(clippy::print_stdout, reason = "devtool reports progress on stdout")]
 async fn request_plan(engine_url: &str, request: &serde_json::Value) -> Res<(i32, i32)> {
     let plan = http_post(&format!("{engine_url}/internal/plan"), request).await?;
     println!("plan: {plan}");
@@ -245,31 +253,12 @@ async fn request_plan(engine_url: &str, request: &serde_json::Value) -> Res<(i32
     Ok((laps, estimate))
 }
 
-async fn announce_race(producer: &Producer, scheduled: RaceScheduled) -> Res<()> {
-    let race_id = scheduled.race_id;
-    producer
-        .publish_payload(
-            RACE_LIFECYCLE,
-            &race_id.to_string(),
-            Payload::RaceScheduled(scheduled),
-        )
-        .await?;
-    producer
-        .publish_payload(
-            RACE_LIFECYCLE,
-            &race_id.to_string(),
-            Payload::RaceOpened(RaceOpened { race_id }),
-        )
-        .await
+fn race_id_arg(args: &[String]) -> Res<i64> {
+    args.first().context("race_id")?.parse().context("race_id")
 }
 
-#[expect(clippy::print_stdout, reason = "devtool reports progress on stdout")]
 async fn schedule(args: &[String]) -> Res<()> {
-    let race_id: i64 = args
-        .first()
-        .context("race_id")?
-        .parse()
-        .context("race_id")?;
+    let race_id = race_id_arg(args)?;
     let venue_id = args.get(1).context("venue_id")?.clone();
     let species = args.get(2).context("species")?.clone();
     let start_in: u64 = args
@@ -307,7 +296,7 @@ async fn schedule(args: &[String]) -> Res<()> {
     let wire_venue_version = u32::try_from(venue_version).context("venue_version")?;
     let wire_laps = u32::try_from(laps).context("laps")?;
     let producer = Producer::new(&config::kafka_brokers(), "devtool")?;
-    let command = GenerateScript {
+    let command = Payload::GenerateScript(GenerateScript {
         race_id,
         engine_version: "1.5.0".into(),
         venue_id: venue_id.clone(),
@@ -315,14 +304,8 @@ async fn schedule(args: &[String]) -> Res<()> {
         laps: wire_laps,
         entrants: entrants.clone(),
         species: species.clone(),
-    };
-    producer
-        .publish_payload(
-            RACE_COMMANDS,
-            &race_id.to_string(),
-            Payload::GenerateScript(command),
-        )
-        .await?;
+    });
+    publish(&producer, RACE_COMMANDS, race_id, command).await?;
     println!("GenerateScript published for race {race_id}; waiting for seal");
     let (seed_hash, script_hash) = wait_for_seal(&client, race_id).await?;
     println!("sealed seedHash {seed_hash} scriptHash {script_hash}");
@@ -333,7 +316,7 @@ async fn schedule(args: &[String]) -> Res<()> {
         )
         .await
         .context("open")?;
-    let scheduled = RaceScheduled {
+    let scheduled = Payload::RaceScheduled(RaceScheduled {
         race_id,
         season_id: 1,
         species: species.clone(),
@@ -348,8 +331,10 @@ async fn schedule(args: &[String]) -> Res<()> {
         entrants: entrants.clone(),
         seed_hash,
         script_hash,
-    };
-    announce_race(&producer, scheduled).await?;
+    });
+    publish(&producer, RACE_LIFECYCLE, race_id, scheduled).await?;
+    let opened = Payload::RaceOpened(RaceOpened { race_id });
+    publish(&producer, RACE_LIFECYCLE, race_id, opened).await?;
     let market_race = MarketRace {
         race_id,
         venue_id: &venue_id,
@@ -365,29 +350,15 @@ async fn schedule(args: &[String]) -> Res<()> {
     Ok(())
 }
 
-#[expect(clippy::print_stdout, reason = "devtool reports progress on stdout")]
 async fn regenerate(args: &[String]) -> Res<()> {
-    let race_id: i64 = args
-        .first()
-        .context("race_id")?
-        .parse()
-        .context("race_id")?;
+    let race_id = race_id_arg(args)?;
     let client = ars_infra::db::connect(&config::database_url()).await?;
     let race = client
         .query_one("SELECT engine_version, venue_id, venue_version, laps, species FROM racing.races WHERE race_id = $1", &[&race_id])
         .await
         .context("race")?;
-    let rows = client
-        .query(
-            &format!(
-                "SELECT {} FROM racing.race_entrants WHERE race_id = $1 ORDER BY entrant_id",
-                ars_infra::convert::ENTRANT_COLUMNS
-            ),
-            &[&race_id],
-        )
-        .await
-        .context("entrants")?;
-    let entrants = rows
+    let entrants = ars_infra::convert::race_entrant_rows(&client, race_id)
+        .await?
         .iter()
         .map(|row| {
             let entrant = ars_infra::convert::entrant_from_row(row)?;
@@ -406,7 +377,7 @@ async fn regenerate(args: &[String]) -> Res<()> {
             })
         })
         .collect::<Res<Vec<_>>>()?;
-    let command = GenerateScript {
+    let command = Payload::GenerateScript(GenerateScript {
         race_id,
         engine_version: race.get(0),
         venue_id: race.get(1),
@@ -414,15 +385,9 @@ async fn regenerate(args: &[String]) -> Res<()> {
         laps: u32::try_from(race.get::<_, i32>(3)).context("laps")?,
         entrants,
         species: race.get(4),
-    };
+    });
     let producer = Producer::new(&config::kafka_brokers(), "devtool")?;
-    producer
-        .publish_payload(
-            RACE_COMMANDS,
-            &race_id.to_string(),
-            Payload::GenerateScript(command),
-        )
-        .await?;
+    publish(&producer, RACE_COMMANDS, race_id, command).await?;
     println!("GenerateScript re-published for race {race_id}");
     Ok(())
 }
@@ -473,10 +438,6 @@ fn summary(payload: &Payload) -> String {
     }
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "devtool watch streams events to stdout"
-)]
 async fn watch(args: &[String]) -> Res<()> {
     let topics: Vec<&str> = if args.is_empty() {
         vec![RACE_LIFECYCLE, RACE_TICKS, MARKET_EVENTS, RACE_COMMANDS]
@@ -515,10 +476,6 @@ async fn watch(args: &[String]) -> Res<()> {
     }
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "devtool reports fatal errors on stderr"
-)]
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

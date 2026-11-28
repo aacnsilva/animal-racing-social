@@ -1,7 +1,7 @@
 import { settings } from '../../lib/config.ts';
 import { many, one, tx, type Client } from '../../lib/db.ts';
 import { newId } from '../../lib/ids.ts';
-import { payload, runConsumer, Topics } from '../../lib/kafka.ts';
+import { payload, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import type { Redis } from '../../lib/redis.ts';
@@ -21,6 +21,11 @@ import {
 } from '../../domain/leaderboard.ts';
 
 const boardKey = (seasonId: string, board: Board) => `lb:${seasonId}:${board}`;
+
+type SeasonEvent = 'seasonStarted' | 'seasonEnding' | 'seasonEnded' | 'leaderboardMoved';
+
+const publish = <C extends SeasonEvent>(client: Client, kind: C, value: PayloadOf<C>) =>
+  enqueue(client, 'season', Topics.seasonEvents, value.seasonId, payload<SeasonEvent>(kind, value));
 
 type StatsRow = {
   user_id: string;
@@ -96,19 +101,13 @@ async function createSeason(client: Client, startsAt: Date, status: 'ACTIVE' | '
 }
 
 async function announceStart(client: Client, season: SeasonRow): Promise<void> {
-  await enqueue(
-    client,
-    'season',
-    Topics.seasonEvents,
-    season.season_id,
-    payload('seasonStarted', {
-      seasonId: season.season_id,
-      startsAt: season.starts_at.toISOString(),
-      endsAt: season.ends_at.toISOString(),
-      startingGrant: season.starting_grant,
-      name: season.name,
-    }),
-  );
+  await publish(client, 'seasonStarted', {
+    seasonId: season.season_id,
+    startsAt: season.starts_at.toISOString(),
+    endsAt: season.ends_at.toISOString(),
+    startingGrant: season.starting_grant,
+    name: season.name,
+  });
 }
 
 async function endSeason(client: Client, season: SeasonRow): Promise<void> {
@@ -133,16 +132,10 @@ async function endSeason(client: Client, season: SeasonRow): Promise<void> {
     `SELECT user_id, rank, score FROM season.season_results WHERE season_id = $1 AND board = 'balance' ORDER BY rank LIMIT 10`,
     [season.season_id],
   );
-  await enqueue(
-    client,
-    'season',
-    Topics.seasonEvents,
-    season.season_id,
-    payload('seasonEnded', {
-      seasonId: season.season_id,
-      top: top.map((row) => ({ userId: row.user_id, rank: row.rank, score: Number(row.score) })),
-    }),
-  );
+  await publish(client, 'seasonEnded', {
+    seasonId: season.season_id,
+    top: top.map((row) => ({ userId: row.user_id, rank: row.rank, score: Number(row.score) })),
+  });
   log.info('season ended', { seasonId: season.season_id, participants: rows.length });
 }
 
@@ -177,16 +170,7 @@ async function maintainSeasons(runtime: Runtime): Promise<void> {
       await client.query('UPDATE season.seasons SET ending_notified_at = now() WHERE season_id = $1', [
         active.season_id,
       ]);
-      await enqueue(
-        client,
-        'season',
-        Topics.seasonEvents,
-        active.season_id,
-        payload('seasonEnding', {
-          seasonId: active.season_id,
-          endsAt: active.ends_at.toISOString(),
-        }),
-      );
+      await publish(client, 'seasonEnding', { seasonId: active.season_id, endsAt: active.ends_at.toISOString() });
     }
   });
   const active = await activeSeason(runtime.pool);
@@ -213,21 +197,15 @@ async function onBalance(
   if (crossings.length === 0) return;
   await tx(runtime.pool, async (client) => {
     for (const crossing of crossings) {
-      await enqueue(
-        client,
-        'season',
-        Topics.seasonEvents,
-        event.seasonId,
-        payload('leaderboardMoved', {
-          seasonId: event.seasonId,
-          userId: event.userId,
-          board: 'balance',
-          fromRank: before === null ? 0 : before + 1,
-          toRank: after === null ? 0 : after + 1,
-          threshold: crossing.threshold,
-          entered: crossing.entered,
-        }),
-      );
+      await publish(client, 'leaderboardMoved', {
+        seasonId: event.seasonId,
+        userId: event.userId,
+        board: 'balance',
+        fromRank: before === null ? 0 : before + 1,
+        toRank: after === null ? 0 : after + 1,
+        threshold: crossing.threshold,
+        entered: crossing.entered,
+      });
     }
   });
 }
@@ -235,14 +213,7 @@ async function onBalance(
 async function onSettled(
   runtime: Runtime,
   eventId: string,
-  event: {
-    betId: string;
-    userId: string;
-    seasonId: string;
-    outcome: 'WON' | 'LOST' | 'VOID' | 'CASHED_OUT';
-    stake: number;
-    returned: number;
-  },
+  event: Parameters<typeof applySettled>[1] & { userId: string; seasonId: string },
 ): Promise<void> {
   const row = await tx(runtime.pool, async (client) => {
     const fresh = await client.query(
@@ -279,39 +250,21 @@ export async function start(): Promise<void> {
     { value: (await activeSeason(runtime.pool)) ? 1 : 0 },
   ]);
   every(30_000, () => maintainSeasons(runtime), runtime, 'season maintenance');
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'season',
-      topics: [Topics.walletEvents, Topics.betEvents],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: async (envelope) => {
-        const event = envelope.payload;
-        if (event?.$case === 'ledgerEntryAppended') {
-          await onBalance(runtime, event.value);
-        } else if (event?.$case === 'betSettled') {
-          const settled = event.value;
-          await onSettled(runtime, envelope.eventId, {
-            betId: settled.betId,
-            userId: settled.userId,
-            seasonId: settled.seasonId,
-            outcome: settledOutcome(settled.outcome),
-            stake: Number(settled.stake),
-            returned: Number(settled.payout),
-          });
-        } else if (event?.$case === 'betCashedOut') {
-          const cashed = event.value;
-          await onSettled(runtime, envelope.eventId, {
-            betId: cashed.betId,
-            userId: cashed.userId,
-            seasonId: cashed.seasonId,
-            outcome: 'CASHED_OUT',
-            stake: Number(cashed.stake),
-            returned: Number(cashed.amount),
-          });
-        }
-      },
-    }),
-  );
+  await runtime.consume('season', [Topics.walletEvents, Topics.betEvents], {
+    ledgerEntryAppended: (entry) => onBalance(runtime, entry),
+    betSettled: (settled, envelope) =>
+      onSettled(runtime, envelope.eventId, {
+        ...settled,
+        outcome: settledOutcome(settled.outcome),
+        stake: Number(settled.stake),
+        returned: Number(settled.payout),
+      }),
+    betCashedOut: (cashed, envelope) =>
+      onSettled(runtime, envelope.eventId, {
+        ...cashed,
+        outcome: 'CASHED_OUT',
+        stake: Number(cashed.stake),
+        returned: Number(cashed.amount),
+      }),
+  });
 }

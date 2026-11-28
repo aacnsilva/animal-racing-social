@@ -1,12 +1,12 @@
-import { decodeCursor, page, pageLimit } from '../../lib/cursor.ts';
+import { page } from '../../lib/cursor.ts';
 import { many, one, type Row } from '../../lib/db.ts';
-import { ApiError, v, type Router } from '../../lib/http.ts';
+import { ApiError, v, type Ctx, type Router } from '../../lib/http.ts';
 import { walletApi } from '../../lib/internal.ts';
 import { activeSeason } from '../../lib/seasons.ts';
 import { addDays, iso, utcDay } from '../../lib/time.ts';
 import { NOTIFICATION_TYPES } from '../../domain/notifications.ts';
 import { betsJson } from '../../read/bets.ts';
-import { requireActiveUser, requireUser, type Deps } from './context.ts';
+import { ledgerJson, paging, requireActiveUser, requireUser, type Deps } from './context.ts';
 
 const BET_STATUSES = [
   'PENDING',
@@ -19,6 +19,14 @@ const BET_STATUSES = [
   'OPEN',
   'SETTLED',
 ] as const;
+
+const STATUS_GROUPS: Record<string, string[]> = {
+  OPEN: ['PENDING', 'ACCEPTED'],
+  SETTLED: ['WON', 'LOST', 'VOID', 'CASHED_OUT'],
+};
+
+const adminNote = (row: Row) =>
+  row.type === 'ADMIN_BONUS' || row.type === 'ADMIN_PENALTY' ? (row.note ?? null) : null;
 
 function notificationJson(row: Row) {
   return {
@@ -40,19 +48,16 @@ async function unreadCount(deps: Deps, userId: string): Promise<number> {
 }
 
 export function meRoutes(router: Router, deps: Deps): void {
-  router.get('/v1/me/bets', async (ctx) => {
-    const { userId } = requireUser(ctx);
-    const limit = pageLimit(ctx.query);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+  const route = (
+    method: 'get' | 'post' | 'put',
+    path: string,
+    handler: (ctx: Ctx, userId: string) => Promise<unknown>,
+  ) => router[method](path, async (ctx) => handler(ctx, requireUser(ctx).userId));
+
+  route('get', '/v1/me/bets', async (ctx, userId) => {
+    const { limit, cursor } = paging(ctx);
     const statusParam = ctx.query.get('status') ? v.oneOf(ctx.query.get('status'), 'status', BET_STATUSES) : null;
-    const statuses =
-      statusParam === 'OPEN'
-        ? ['PENDING', 'ACCEPTED']
-        : statusParam === 'SETTLED'
-          ? ['WON', 'LOST', 'VOID', 'CASHED_OUT']
-          : statusParam
-            ? [statusParam]
-            : null;
+    const statuses = statusParam ? (STATUS_GROUPS[statusParam] ?? [statusParam]) : null;
     const raceId = ctx.query.get('raceId') ? v.id(ctx.query.get('raceId'), 'raceId') : null;
     const rows = await many(
       deps.pool,
@@ -61,47 +66,31 @@ export function meRoutes(router: Router, deps: Deps): void {
          AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM betting.bet_legs l WHERE l.user_id = b.user_id AND l.bet_id = b.bet_id AND l.race_id = $3))
          AND ($4::timestamptz IS NULL OR (b.requested_at, b.bet_id) < ($4, $5::bigint))
        ORDER BY b.requested_at DESC, b.bet_id DESC LIMIT $6`,
-      [userId, statuses, raceId, cursor?.[0] ?? null, cursor?.[1] ?? '0', limit + 1],
+      [userId, statuses, raceId, ...cursor, limit + 1],
     );
     const result = page(rows, limit, (row) => [row.requested_at.toISOString(), row.bet_id]);
     return { items: await betsJson(deps.pool, result.items), nextCursor: result.nextCursor };
   });
 
-  router.get('/v1/me/wallet', async (ctx) => {
-    const { userId } = requireUser(ctx);
+  route('get', '/v1/me/wallet', async (ctx, userId) => {
     const season = await activeSeason(deps.pool);
     if (!season) throw new ApiError(409, 'CONFLICT', 'No active season');
     return walletApi.ensure(userId, season.season_id);
   });
 
-  router.get('/v1/me/wallet/ledger', async (ctx) => {
-    const { userId } = requireUser(ctx);
-    const limit = pageLimit(ctx.query);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+  route('get', '/v1/me/wallet/ledger', async (ctx, userId) => {
+    const { limit, cursor } = paging(ctx);
     const rows = await many(
       deps.pool,
       `SELECT * FROM wallet.ledger_entries WHERE user_id = $1 AND ($2::timestamptz IS NULL OR (created_at, entry_id) < ($2, $3::bigint))
        ORDER BY created_at DESC, entry_id DESC LIMIT $4`,
-      [userId, cursor?.[0] ?? null, cursor?.[1] ?? '0', limit + 1],
+      [userId, ...cursor, limit + 1],
     );
     const result = page(rows, limit, (row) => [row.created_at.toISOString(), row.entry_id]);
-    return {
-      items: result.items.map((row) => ({
-        entryId: row.entry_id,
-        seasonId: row.season_id,
-        type: row.type,
-        amount: Number(row.amount),
-        refId: row.ref_id,
-        balanceAfter: Number(row.balance_after),
-        note: row.type === 'ADMIN_BONUS' || row.type === 'ADMIN_PENALTY' ? (row.note ?? null) : null,
-        createdAt: iso(row.created_at),
-      })),
-      nextCursor: result.nextCursor,
-    };
+    return { items: result.items.map((row) => ledgerJson(row, adminNote(row))), nextCursor: result.nextCursor };
   });
 
-  router.get('/v1/me/rewards/daily', async (ctx) => {
-    const { userId } = requireUser(ctx);
+  route('get', '/v1/me/rewards/daily', async (ctx, userId) => {
     const season = await activeSeason(deps.pool);
     const reward = await one(deps.pool, 'SELECT * FROM wallet.daily_rewards WHERE user_id = $1', [userId]);
     const today = utcDay();
@@ -119,31 +108,26 @@ export function meRoutes(router: Router, deps: Deps): void {
 
   router.post('/v1/me/rewards/daily', async (ctx) => {
     const { userId } = await requireActiveUser(ctx, deps);
-    const claimed = await walletApi.dailyClaim(userId);
-    return { amount: claimed.amount, balance: claimed.balance, streak: claimed.streak };
+    const { amount, balance, streak } = await walletApi.dailyClaim(userId);
+    return { amount, balance, streak };
   });
 
-  router.get('/v1/me/rewards/lifesaver', async (ctx) => {
-    const { userId } = requireUser(ctx);
-    return walletApi.lifesaverStatus(userId);
-  });
+  route('get', '/v1/me/rewards/lifesaver', async (_ctx, userId) => walletApi.lifesaverStatus(userId));
 
   router.post('/v1/me/rewards/lifesaver', async (ctx) => {
     const { userId } = await requireActiveUser(ctx, deps);
     return walletApi.lifesaverClaim(userId);
   });
 
-  router.get('/v1/me/notifications', async (ctx) => {
-    const { userId } = requireUser(ctx);
-    const limit = pageLimit(ctx.query);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+  route('get', '/v1/me/notifications', async (ctx, userId) => {
+    const { limit, cursor } = paging(ctx);
     const unreadOnly = ctx.query.get('unread') === 'true';
     const rows = await many(
       deps.pool,
       `SELECT * FROM notification.notifications WHERE user_id = $1 AND (NOT $2 OR read_at IS NULL)
          AND ($3::timestamptz IS NULL OR (created_at, notification_id) < ($3, $4::bigint))
        ORDER BY created_at DESC, notification_id DESC LIMIT $5`,
-      [userId, unreadOnly, cursor?.[0] ?? null, cursor?.[1] ?? '0', limit + 1],
+      [userId, unreadOnly, ...cursor, limit + 1],
     );
     const result = page(rows, limit, (row) => [row.created_at.toISOString(), row.notification_id]);
     return {
@@ -153,8 +137,7 @@ export function meRoutes(router: Router, deps: Deps): void {
     };
   });
 
-  router.post('/v1/me/notifications/read', async (ctx) => {
-    const { userId } = requireUser(ctx);
+  route('post', '/v1/me/notifications/read', async (ctx, userId) => {
     const body = await ctx.body();
     if (body.all === true) {
       await deps.pool.query(
@@ -173,15 +156,13 @@ export function meRoutes(router: Router, deps: Deps): void {
     return { unreadCount: count };
   });
 
-  router.get('/v1/me/notification-settings', async (ctx) => {
-    const { userId } = requireUser(ctx);
+  route('get', '/v1/me/notification-settings', async (ctx, userId) => {
     const row = await one(deps.pool, 'SELECT enabled, types FROM notification.settings WHERE user_id = $1', [userId]);
     const types = Object.fromEntries(NOTIFICATION_TYPES.map((type) => [type, row?.types?.[type] !== false]));
     return { enabled: row?.enabled ?? true, types };
   });
 
-  router.put('/v1/me/notification-settings', async (ctx) => {
-    const { userId } = requireUser(ctx);
+  route('put', '/v1/me/notification-settings', async (ctx, userId) => {
     const body = await ctx.body();
     const enabled = v.bool(body.enabled, 'enabled');
     const rawTypes = body.types === undefined ? {} : v.obj(body.types, 'types');

@@ -1,22 +1,7 @@
 import * as THREE from 'three';
 import type { EntrantState } from '../../lib/types';
-import {
-  loft,
-  mergeGroups,
-  mirrorX,
-  rotate2,
-  Skeleton,
-  solveLimb,
-  type LoftOptions,
-  type Ring,
-  type Vec3,
-  type Weights,
-} from '../kit';
-import { addEffects, frac, gearAtlas, mix, smooth, stateTint, type AnimalRig } from './rig';
-
-export type NamedWeights = string | Record<string, number>;
-export type NamedRing = Omit<Ring, 'w'> & { w?: NamedWeights };
-export type NamedLoftOptions = Omit<LoftOptions, 'weights'> & { weights?: NamedWeights };
+import { rotate2, solveLimb, type LoftOptions, type Vec3 } from '../kit';
+import { frac, mix, RigBuilder, smooth, Vitals, type AnimalRig, type NamedRing } from './rig';
 
 export type LegSpec = {
   x: number;
@@ -52,23 +37,13 @@ export type GaitSpec = {
   tailStream: number;
 };
 
-export type BuildContext = {
-  coat: THREE.BufferGeometry[];
-  gear: THREE.BufferGeometry[];
-  loft: (rings: NamedRing[], options?: NamedLoftOptions) => THREE.BufferGeometry;
-  mirror: (geometry: THREE.BufferGeometry) => THREE.BufferGeometry;
-  both: (list: THREE.BufferGeometry[], geometry: THREE.BufferGeometry) => void;
-  bone: (name: string) => number;
-  addBone: (name: string, parent: string, position: Vec3) => number;
-};
-
 export type QuadSpec = {
   joints: { body: Vec3; chest: Vec3; pelvis: Vec3; neck: Vec3[]; head: Vec3; tail: Vec3[] };
   fore: LegSpec;
   hind: LegSpec;
   legPaint: (kind: 'fore' | 'hind', side: number) => LoftOptions['paint'];
   legDetail?: (y: number) => number;
-  build: (ctx: BuildContext) => void;
+  build: (ctx: RigBuilder) => void;
   coatMaterial: () => THREE.MeshStandardMaterial;
   gait: GaitSpec;
   height: number;
@@ -93,128 +68,61 @@ type LegRig = {
   index: number;
 };
 
-const SEGMENT_WEIGHTS: Record<string, (attach: string, prefix: string, blend: number) => Record<string, number>> = {
-  '-1': (attach, prefix, blend) => ({ [attach]: blend, [`${prefix}0`]: 1 - blend }),
-  '0': (_, prefix) => ({ [`${prefix}0`]: 1 }),
-  '0.5': (_, prefix) => ({ [`${prefix}0`]: 0.5, [`${prefix}1`]: 0.5 }),
-  '1': (_, prefix) => ({ [`${prefix}1`]: 1 }),
-  '1.5': (_, prefix) => ({ [`${prefix}1`]: 0.5, [`${prefix}2`]: 0.5 }),
-  '2': (_, prefix) => ({ [`${prefix}2`]: 1 }),
-  '2.5': (_, prefix) => ({ [`${prefix}2`]: 0.5, [`${prefix}3`]: 0.5 }),
-  '3': (_, prefix) => ({ [`${prefix}3`]: 1 }),
-};
+function segmentWeights(segment: number, attach: string, prefix: string, blend: number): Record<string, number> {
+  if (segment < 0) return { [attach]: blend, [`${prefix}0`]: 1 - blend };
+  if (Number.isInteger(segment)) return { [`${prefix}${segment}`]: 1 };
+  return { [`${prefix}${segment - 0.5}`]: 0.5, [`${prefix}${segment + 0.5}`]: 0.5 };
+}
 
 const angleOf = (from: [number, number], to: [number, number]) => Math.atan2(to[1] - from[1], to[0] - from[0]);
 const distance = (from: [number, number], to: [number, number]) => Math.hypot(to[0] - from[0], to[1] - from[1]);
 
 export function buildQuadruped(spec: QuadSpec): AnimalRig {
-  const skeleton = new Skeleton();
-  const names = new Map<string, number>();
-  const bone = (name: string) => {
-    const index = names.get(name);
-    if (index === undefined) throw new Error(`Unknown bone ${name}`);
-    return index;
-  };
-  const addBone = (name: string, parent: string, position: Vec3) => {
-    const index = skeleton.add(parent ? bone(parent) : -1, position);
-    names.set(name, index);
-    return index;
-  };
+  const b = new RigBuilder();
   const j = spec.joints;
-  addBone('body', '', j.body);
-  addBone('chest', 'body', j.chest);
-  addBone('pelvis', 'body', j.pelvis);
-  j.neck.forEach((position, i) => addBone(`neck${i}`, i ? `neck${i - 1}` : 'chest', position));
-  addBone('head', `neck${j.neck.length - 1}`, j.head);
-  j.tail.forEach((position, i) => addBone(`tail${i}`, i ? `tail${i - 1}` : 'pelvis', position));
+  b.addBone('body', '', j.body);
+  b.addBone('chest', 'body', j.chest);
+  b.addBone('pelvis', 'body', j.pelvis);
+  j.neck.forEach((position, i) => b.addBone(`neck${i}`, i ? `neck${i - 1}` : 'chest', position));
+  b.addBone('head', `neck${j.neck.length - 1}`, j.head);
+  j.tail.forEach((position, i) => b.addBone(`tail${i}`, i ? `tail${i - 1}` : 'pelvis', position));
   const legNames: [string, LegSpec, number, boolean][] = [
     ['FL', spec.fore, 1, true],
     ['FR', spec.fore, -1, true],
     ['HL', spec.hind, 1, false],
     ['HR', spec.hind, -1, false],
   ];
-  for (const [prefix, leg, side] of legNames) {
+  for (const [prefix, leg, side, fore] of legNames) {
     const x = leg.x * side;
-    addBone(`${prefix}0`, leg.attach, [x, leg.pivot[0], leg.pivot[1]]);
-    leg.joints.forEach((joint, i) => addBone(`${prefix}${i + 1}`, `${prefix}${i}`, [x, joint[0], joint[1]]));
+    b.addBone(`${prefix}0`, leg.attach, [x, leg.pivot[0], leg.pivot[1]]);
+    leg.joints.forEach((joint, i) => b.addBone(`${prefix}${i + 1}`, `${prefix}${i}`, [x, joint[0], joint[1]]));
+    const rings: NamedRing[] = leg.rings.map(([y, z, rx, ry, segment]) => ({
+      p: [x + (leg.splay ?? 0) * side * Math.max(0, 1 - y / leg.pivot[0]), y, z],
+      rx,
+      ry,
+      w: segmentWeights(segment, leg.attach, prefix, leg.bodyBlend),
+      detail: spec.legDetail?.(y),
+    }));
+    const paint = spec.legPaint(fore ? 'fore' : 'hind', side);
+    b.skin.push(b.loft(rings, { ref: [0, 0, 1], segments: 10, sub: 3, paint }));
   }
-
-  const resolve = (weights: NamedWeights | undefined): Weights | undefined => {
-    if (weights === undefined) return undefined;
-    if (typeof weights === 'string') return bone(weights);
-    const out: Record<number, number> = {};
-    for (const key of Object.keys(weights)) out[bone(key)] = weights[key];
-    return out;
-  };
-  const namedLoft = (rings: NamedRing[], options: NamedLoftOptions = {}) =>
-    loft(
-      rings.map((ring) => ({ ...ring, w: resolve(ring.w) })),
-      { ...options, weights: resolve(options.weights) },
-    );
-  const swap = new Map<number, number>();
   for (let i = 0; i < 4; i += 1) {
-    for (const [left, right] of [
-      ['FL', 'FR'],
-      ['HL', 'HR'],
-    ]) {
-      swap.set(bone(`${left}${i}`), bone(`${right}${i}`));
-      swap.set(bone(`${right}${i}`), bone(`${left}${i}`));
-    }
+    b.pair(`FL${i}`, `FR${i}`);
+    b.pair(`HL${i}`, `HR${i}`);
   }
-  const mirror = (geometry: THREE.BufferGeometry) => mirrorX(geometry, (index) => swap.get(index) ?? index);
-  const coat: THREE.BufferGeometry[] = [];
-  const gear: THREE.BufferGeometry[] = [];
-  const ctx: BuildContext = {
-    coat,
-    gear,
-    loft: namedLoft,
-    mirror,
-    both: (list, geometry) => list.push(geometry, mirror(geometry)),
-    bone,
-    addBone,
-  };
+  spec.build(b);
 
-  for (const [kind, leg] of [
-    ['fore', spec.fore],
-    ['hind', spec.hind],
-  ] as const) {
-    const prefix = kind === 'fore' ? 'F' : 'H';
-    for (const side of [1, -1]) {
-      const name = `${prefix}${side > 0 ? 'L' : 'R'}`;
-      const rings: NamedRing[] = leg.rings.map(([y, z, rx, ry, segment]) => ({
-        p: [leg.x * side + (leg.splay ?? 0) * side * Math.max(0, 1 - y / leg.pivot[0]), y, z],
-        rx,
-        ry,
-        w: SEGMENT_WEIGHTS[String(segment)](leg.attach, name, leg.bodyBlend),
-        detail: spec.legDetail?.(y),
-      }));
-      coat.push(namedLoft(rings, { ref: [0, 0, 1], segments: 10, sub: 3, paint: spec.legPaint(kind, side) }));
-    }
-  }
-  spec.build(ctx);
+  const root = b.build(spec.coatMaterial());
 
-  const coatMaterial = spec.coatMaterial();
-  const gearMaterial = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: gearAtlas(),
-    roughness: 0.62,
-    side: THREE.DoubleSide,
-  });
-  const geometry = mergeGroups([coat, gear]);
-  const mesh = skeleton.skin(geometry, [coatMaterial, gearMaterial]);
-  const root = new THREE.Group();
-  root.add(mesh);
-
-  const bones = (name: string) => skeleton.bones[bone(name)];
-  const body = bones('body');
-  const chest = bones('chest');
-  const pelvis = bones('pelvis');
-  const neck = j.neck.map((_, i) => bones(`neck${i}`));
-  const head = bones('head');
-  const tail = j.tail.map((_, i) => bones(`tail${i}`));
-  const seat = names.has('seat') ? bones('seat') : null;
-  const riderTorso = names.has('torso') ? bones('torso') : null;
-  const helm = names.has('helm') ? bones('helm') : null;
+  const body = b.bone('body');
+  const chest = b.bone('chest');
+  const pelvis = b.bone('pelvis');
+  const neck = j.neck.map((_, i) => b.bone(`neck${i}`));
+  const head = b.bone('head');
+  const tail = j.tail.map((_, i) => b.bone(`tail${i}`));
+  const seat = b.has('seat') ? b.bone('seat') : null;
+  const riderTorso = b.has('torso') ? b.bone('torso') : null;
+  const helm = b.has('helm') ? b.bone('helm') : null;
   const seatRest = seat ? seat.position.clone() : new THREE.Vector3();
   const bodyRestY = body.position.y;
   const restBody: [number, number] = [j.body[2], j.body[1]];
@@ -233,7 +141,7 @@ export function buildQuadruped(spec: QuadSpec): AnimalRig {
     const restLower = angleOf(j2, j3);
     return {
       spec: leg,
-      bones: [0, 1, 2, 3].map((i) => bones(`${prefix}${i}`)),
+      bones: [0, 1, 2, 3].map((i) => b.bone(`${prefix}${i}`)),
       attach: leg.attach,
       upper: distance(pivot, j1),
       middle: distance(j1, j2),
@@ -248,24 +156,15 @@ export function buildQuadruped(spec: QuadSpec): AnimalRig {
     };
   });
 
-  const effects = addEffects(root, body, spec.lane, spec.trailLength);
-  const tint = stateTint([coatMaterial, gearMaterial]);
+  const vitals = new Vitals(root, body, spec.lane, spec.trailLength, b.materials, { response: 8, dnfWeary: 1.4 });
   const gait = spec.gait;
   const solution = { upper: 0, middle: 0, lower: 0 };
   let cycle = (spec.seed % 97) / 97;
-  let wobble = 0;
-  let weary = 0;
-  let pace = 0;
-  let glory = 0;
   const seedPhase = (spec.seed % 628) / 100;
 
   const update = (state: EntrantState, speed: number, dt: number, time: number) => {
-    const target = state === 'DNF' ? 0 : speed;
-    pace += (target - pace) * Math.min(1, dt * 8);
-    const v = pace;
-    wobble += ((state === 'STUMBLED' ? 1 : 0) - wobble) * Math.min(1, dt * (state === 'STUMBLED' ? 6 : 2.5));
-    weary += ((state === 'TIRED' ? 1 : state === 'DNF' ? 1.4 : 0) - weary) * Math.min(1, dt * 2);
-    glory += ((state === 'FINISHED' ? 1 : 0) - glory) * Math.min(1, dt * 1.5);
+    vitals.update(state, speed, dt, time);
+    const { pace: v, wobble, weary, glory } = vitals;
     const g = smooth(gait.trotSpeed, gait.gallopSpeed, v);
     const move = smooth(0.05, 1.2, v);
     const stride = mix(gait.walkStride, gait.stride, smooth(1, gait.topSpeed, v)) * (1 - 0.1 * weary * g);
@@ -377,9 +276,6 @@ export function buildQuadruped(spec: QuadSpec): AnimalRig {
       riderTorso.rotation.x = -upright + Math.sin(tau * (cycle - 0.2)) * 0.05 * g + 0.12 * weary * g;
       if (helm) helm.rotation.x = upright * 0.75 - 0.1 * weary;
     }
-
-    tint(state, dt);
-    effects.update(state, dt, time);
   };
 
   return { root, height: spec.height, update };

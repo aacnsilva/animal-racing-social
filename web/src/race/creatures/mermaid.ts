@@ -1,20 +1,82 @@
 import * as THREE from 'three';
-import { ball, pixelTexture, type Vec3 } from '../kit';
-import { aquaticSkin, foil, type AquaticBuilder, type NamedRing } from './aquaticKit';
-import { smooth } from './rig';
+import { ball, lazy, pixelTexture, triplanarDetail, type Vec3 } from '../kit';
+import { foil, type Profile } from './aquaticKit';
+import { atlasCell, BLANK_UV, smooth, type NamedRing, type NamedWeights, type RigBuilder } from './rig';
 
-export type MermaidSpec = {
-  parent: string;
+type Tail = [Vec3, Vec3, Vec3, Vec3, Vec3];
+
+type MermaidSpec = {
   seat: Vec3;
   lean: number;
   hand: Vec3;
-  tail: [Vec3, Vec3, Vec3, Vec3, Vec3];
+  tail: Tail;
   tailAmp: [number, number, number, number];
   laneIndex: number;
   lane: THREE.Color;
 };
 
-export type RiderPose = {
+type SaddleSpec = Omit<MermaidSpec, 'seat' | 'hand' | 'tail'> & {
+  weights: (z: number) => NamedWeights;
+  cloth: number[];
+  arc: number;
+  straps: [number, number][];
+  handleZ: number;
+  seatZ: number;
+  tail: (seatY: number) => Tail;
+};
+
+export function addSaddle(b: RigBuilder, profile: Profile, spec: SaddleSpec): (pose: RiderPose) => void {
+  const blank = { uvRect: BLANK_UV };
+  const ring = (z: number, inflate: number) => profile.ring(z, inflate, spec.weights(z));
+  b.gear.push(
+    b.loft(
+      spec.cloth.map((z) => ring(z, 0.012)),
+      {
+        color: '#ffffff',
+        uvRect: atlasCell(spec.laneIndex),
+        segments: 18,
+        sub: 3,
+        arc: [-spec.arc, Math.PI + spec.arc],
+      },
+    ),
+  );
+  for (const [z0, z1] of spec.straps) {
+    b.gear.push(
+      b.loft([ring(z0, 0.018), ring(z1, 0.018)], {
+        color: '#2a1a12',
+        ...blank,
+        segments: 20,
+        sub: 1,
+        capStart: false,
+        capEnd: false,
+      }),
+    );
+  }
+  const z = spec.handleZ;
+  const y = profile.top(z) + 0.012;
+  const handle: [number, number][] = [
+    [-0.085, -0.02],
+    [-0.075, 0.06],
+    [0, 0.085],
+    [0.075, 0.06],
+    [0.085, -0.02],
+  ];
+  b.gear.push(
+    b.loft(
+      handle.map(([x, dy]) => ({ p: [x, y + dy, z], rx: 0.013, ry: 0.013 })),
+      { color: '#d6d9dd', ...blank, ref: [0, 0, 1], segments: 6, sub: 3, weights: spec.weights(z) },
+    ),
+  );
+  const seatY = profile.top(spec.seatZ) + 0.085;
+  return addMermaid(b, {
+    ...spec,
+    seat: [0, seatY, spec.seatZ],
+    hand: [0.07, y + 0.07, z - 0.005],
+    tail: spec.tail(seatY),
+  });
+}
+
+type RiderPose = {
   dt: number;
   time: number;
   speed: number;
@@ -28,47 +90,40 @@ export type RiderPose = {
 const SKIN = ['#d49a6a', '#b87445', '#7f4c2f', '#e2b088', '#9a5f38'];
 const HAIR = ['#b5341f', '#e8bf55', '#2c1d15', '#6a3fc0', '#1f8f88', '#e77aa6', '#e9e4d0', '#0f0d0e', '#7a4a24'];
 
-let scaleMap: THREE.Texture | null = null;
-let scaleBump: THREE.Texture | null = null;
-
-function scaleField(size: number, cells: number): Float32Array {
-  const out = new Float32Array(size * size);
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      const u = (x / size) * cells;
-      const v = (y / size) * cells;
-      const a = Math.hypot(u - Math.round(u), v - Math.round(v));
-      const b = Math.hypot(u - 0.5 - Math.round(u - 0.5), v - 0.5 - Math.round(v - 0.5));
-      out[y * size + x] = Math.min(a, b) * 2;
-    }
+const scaleTextures = lazy(() => {
+  const size = 128;
+  const field = new Float32Array(size * size);
+  for (let i = 0; i < field.length; i += 1) {
+    const u = ((i % size) / size) * 8;
+    const v = (Math.floor(i / size) / size) * 8;
+    const a = Math.hypot(u - Math.round(u), v - Math.round(v));
+    const b = Math.hypot(u - 0.5 - Math.round(u - 0.5), v - 0.5 - Math.round(v - 0.5));
+    field[i] = Math.min(a, b) * 2;
   }
-  return out;
-}
+  const map = pixelTexture(size, (_, __, i) => {
+    const value = 1.04 - 0.3 * smooth(0.4, 0.72, field[i]);
+    return [value, value, value];
+  });
+  const bump = pixelTexture(
+    size,
+    (_, __, i) => {
+      const value = 1 - field[i];
+      return [value, value, value];
+    },
+    false,
+  );
+  return { map, bump };
+});
 
 export function mermaidMaterial(): THREE.MeshPhysicalMaterial {
-  const size = 128;
-  if (!scaleMap || !scaleBump) {
-    const field = scaleField(size, 8);
-    scaleMap = pixelTexture(size, (_, __, i) => {
-      const value = 1.04 - 0.3 * smooth(0.4, 0.72, field[i]);
-      return [value, value, value];
-    });
-    scaleBump = pixelTexture(
-      size,
-      (_, __, i) => {
-        const value = 1 - field[i];
-        return [value, value, value];
-      },
-      false,
-    );
-  }
   const material = new THREE.MeshPhysicalMaterial({
     vertexColors: true,
     roughness: 0.52,
     metalness: 0,
     side: THREE.DoubleSide,
   });
-  aquaticSkin(material, { map: scaleMap, scale: 5.5, bump: scaleBump, bumpScale: 5.5, bumpStrength: 0.006 });
+  const { map, bump } = scaleTextures();
+  triplanarDetail(material, { map, top: 'zx', scale: 5.5, bump, bumpScale: 5.5, bumpStrength: 0.006 });
   return material;
 }
 
@@ -78,7 +133,7 @@ const flip = (v: Vec3): Vec3 => [-v[0], v[1], v[2]];
 const IDENTITY = new THREE.Quaternion();
 const FORWARD = new THREE.Vector3(0, 0, 1);
 
-export function addMermaid(b: AquaticBuilder, spec: MermaidSpec): (pose: RiderPose) => void {
+function addMermaid(b: RigBuilder, spec: MermaidSpec): (pose: RiderPose) => void {
   const [, sy, sz] = spec.seat;
   const cl = Math.cos(spec.lean);
   const sl = Math.sin(spec.lean);
@@ -98,7 +153,7 @@ export function addMermaid(b: AquaticBuilder, spec: MermaidSpec): (pose: RiderPo
   const flukeColor = spec.lane.clone().lerp(new THREE.Color('#bff3ea'), 0.3);
   const top = spec.lane.clone().lerp(white, 0.08);
 
-  b.addBone('m_seat', spec.parent, spec.seat);
+  b.addBone('m_seat', 'body', spec.seat);
   b.addBone('m_torso', 'm_seat', tor(0, 0.12, 0));
   b.addBone('m_head', 'm_torso', tor(0, 0.48, 0));
   const hairPath: Vec3[] = [
@@ -179,40 +234,13 @@ export function addMermaid(b: AquaticBuilder, spec: MermaidSpec): (pose: RiderPo
     });
   }
   list.push(b.loft(headRings, { color: skin, ref: [0, 0, 1], segments: 12, sub: 2, detail: 0 }));
-  const headBone = b.index('m_head');
-  for (const side of [-1, 1]) {
-    list.push(
-      ball(hd(side * 0.029, 0.11, 0.088), [0.0095, 0.0105, 0.007], {
-        color: '#1b1412',
-        weights: headBone,
-        detail: 0,
-        segments: 6,
-        rings: 3,
-      }),
-    );
-  }
+  const feature = (centre: Vec3, radius: Vec3, color: THREE.ColorRepresentation, segments = 6) =>
+    ball(centre, radius, { color, weights: b.index('m_head'), detail: 0, segments, rings: segments / 2 });
+  for (const side of [-1, 1]) list.push(feature(hd(side * 0.029, 0.11, 0.088), [0.0095, 0.0105, 0.007], '#1b1412'));
   list.push(
-    ball(hd(0, 0.086, 0.1), [0.009, 0.013, 0.011], {
-      color: skin.clone().multiplyScalar(0.94),
-      weights: headBone,
-      detail: 0,
-      segments: 6,
-      rings: 3,
-    }),
-    ball(hd(0, 0.054, 0.083), [0.017, 0.006, 0.007], {
-      color: '#9c3f3c',
-      weights: headBone,
-      detail: 0,
-      segments: 6,
-      rings: 3,
-    }),
-    ball(hd(0, 0.152, -0.012), [0.097, 0.1, 0.106], {
-      color: hair,
-      weights: headBone,
-      detail: 0,
-      segments: 12,
-      rings: 6,
-    }),
+    feature(hd(0, 0.086, 0.1), [0.009, 0.013, 0.011], skin.clone().multiplyScalar(0.94)),
+    feature(hd(0, 0.054, 0.083), [0.017, 0.006, 0.007], '#9c3f3c'),
+    feature(hd(0, 0.152, -0.012), [0.097, 0.1, 0.106], hair, 12),
     b.loft(
       [
         { p: hairPath[0], rx: 0.06, ry: 0.045, w: 'm_head' },

@@ -2,52 +2,20 @@ import { friendlyCode } from './errors';
 import { fmtPoints, titleCase } from './format';
 import type { Notification } from './types';
 
-export const NOTIFICATION_TYPES = [
-  'RACE_STARTING',
-  'BET_WON',
-  'BET_LOST',
-  'BET_VOID',
-  'BET_REJECTED',
-  'CASHOUT_DONE',
-  'CASHOUT_REJECTED',
-  'DAILY_REWARD_READY',
-  'LEADERBOARD_MOVE',
-  'SEASON_ENDING',
-  'SEASON_RESULT',
-  'POINTS_BONUS',
-  'POINTS_PENALTY',
-] as const;
-
-export const NOTIFICATION_LABEL: Record<string, string> = {
-  RACE_STARTING: 'Race starting soon',
-  BET_WON: 'Bet won',
-  BET_LOST: 'Bet lost',
-  BET_VOID: 'Bet voided',
-  BET_REJECTED: 'Bet rejected',
-  CASHOUT_DONE: 'Cash-out completed',
-  CASHOUT_REJECTED: 'Cash-out rejected',
-  DAILY_REWARD_READY: 'Daily reward ready',
-  LEADERBOARD_MOVE: 'Leaderboard moves',
-  SEASON_ENDING: 'Season ending',
-  SEASON_RESULT: 'Season results',
-  POINTS_BONUS: 'Bonus points',
-  POINTS_PENALTY: 'Penalties',
-};
-
-export const NOTIFICATION_ICON: Record<string, string> = {
-  RACE_STARTING: '⏱',
-  BET_WON: '★',
-  BET_LOST: '✕',
-  BET_VOID: '↺',
-  BET_REJECTED: '!',
-  CASHOUT_DONE: '⇣',
-  CASHOUT_REJECTED: '!',
-  DAILY_REWARD_READY: '◎',
-  LEADERBOARD_MOVE: '↑',
-  SEASON_ENDING: '⌛',
-  SEASON_RESULT: '♛',
-  POINTS_BONUS: '+',
-  POINTS_PENALTY: '⚑',
+export const NOTIFICATIONS: Record<string, { label: string; icon: string }> = {
+  RACE_STARTING: { label: 'Race starting soon', icon: '⏱' },
+  BET_WON: { label: 'Bet won', icon: '★' },
+  BET_LOST: { label: 'Bet lost', icon: '✕' },
+  BET_VOID: { label: 'Bet voided', icon: '↺' },
+  BET_REJECTED: { label: 'Bet rejected', icon: '!' },
+  CASHOUT_DONE: { label: 'Cash-out completed', icon: '⇣' },
+  CASHOUT_REJECTED: { label: 'Cash-out rejected', icon: '!' },
+  DAILY_REWARD_READY: { label: 'Daily reward ready', icon: '◎' },
+  LEADERBOARD_MOVE: { label: 'Leaderboard moves', icon: '↑' },
+  SEASON_ENDING: { label: 'Season ending', icon: '⌛' },
+  SEASON_RESULT: { label: 'Season results', icon: '♛' },
+  POINTS_BONUS: { label: 'Bonus points', icon: '+' },
+  POINTS_PENALTY: { label: 'Penalties', icon: '⚑' },
 };
 
 export const str = (value: unknown): string => {

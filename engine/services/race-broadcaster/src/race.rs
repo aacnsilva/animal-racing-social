@@ -17,13 +17,18 @@ use crate::Ctx;
 use crate::metrics;
 use crate::publish::{entrant_number, finished_message, standings, state_json, tick_message};
 
-pub const STATE_TTL_SECONDS: u64 = 7200;
+const STATE_TTL_SECONDS: u64 = 7200;
 
-pub fn state_key(race_id: i64) -> String {
+fn state_key(race_id: i64) -> String {
     format!("race:{race_id}:state")
 }
 
-fn root_span(name: &'static str, flow: &'static str, race_id: i64) -> tracing::Span {
+fn root_span(
+    name: &'static str,
+    flow: &'static str,
+    race_id: i64,
+    race_class: Option<&str>,
+) -> tracing::Span {
     tracing::info_span!(
         parent: None,
         "broadcaster",
@@ -31,8 +36,23 @@ fn root_span(name: &'static str, flow: &'static str, race_id: i64) -> tracing::S
         "otel.status_code" = Empty,
         "ars.flow" = flow,
         "ars.race_id" = %race_id,
-        "race_class" = Empty,
+        "race_class" = race_class,
     )
+}
+
+async fn publish(ctx: &Ctx, topic: &str, race_id: i64, payload: Payload) -> Res<()> {
+    ctx.producer
+        .publish_payload(topic, &race_id.to_string(), payload)
+        .await
+}
+
+async fn publish_started(ctx: &Ctx, race_id: i64, started_at: SystemTime) -> Res<()> {
+    let started_at = format_rfc3339(started_at);
+    let payload = Payload::RaceStarted(RaceStarted {
+        race_id,
+        started_at,
+    });
+    publish(ctx, RACE_LIFECYCLE, race_id, payload).await
 }
 
 struct Clock {
@@ -47,6 +67,10 @@ impl Clock {
     fn tick_time(&self, tick: u32) -> SystemTime {
         self.start_at + Duration::from_millis(u64::from(tick) * u64::from(self.tick_ms))
     }
+
+    fn span(&self, name: &'static str, flow: &'static str) -> tracing::Span {
+        root_span(name, flow, self.race_id, Some(&self.race_class))
+    }
 }
 
 enum Start {
@@ -55,7 +79,7 @@ enum Start {
     Skipped,
 }
 
-pub async fn sleep_until(target: SystemTime) {
+async fn sleep_until(target: SystemTime) {
     if let Ok(wait) = target.duration_since(SystemTime::now()) {
         tokio::time::sleep(wait).await;
     }
@@ -85,9 +109,9 @@ async fn load_script(ctx: &Ctx, race_id: i64) -> Res<Loaded> {
     let aad = race_id.to_string();
     let compressed = ctx.keyring.open(&key_id, &aad, &script_ciphertext)?;
     let decoded = compressed.clone();
-    let script = tokio::task::spawn_blocking(move || {
+    let script = tokio::task::spawn_blocking(move || -> Res<RaceScript> {
         let json = decompress(&decoded)?;
-        RaceScript::from_json_bytes(&json).map_err(|err| err.to_string())
+        Ok(RaceScript::from_json_bytes(&json)?)
     })
     .await
     .context("parse task")??;
@@ -99,37 +123,37 @@ async fn load_script(ctx: &Ctx, race_id: i64) -> Res<Loaded> {
     })
 }
 
-async fn race_header(ctx: &Ctx, race_id: i64) -> Res<Option<(String, String)>> {
-    let conn = ctx.db.acquire().await?;
-    let row = conn
-        .query_opt(
-            "SELECT status, race_class FROM racing.races WHERE race_id = $1",
-            &[&race_id],
-        )
-        .await
-        .context("load race status")?;
-    Ok(row.map(|row| (row.get(0), row.get(1))))
+struct RaceRow {
+    status: String,
+    race_class: String,
+    started_at: Option<SystemTime>,
 }
 
-async fn current_status(ctx: &Ctx, race_id: i64) -> Res<Option<(String, Option<SystemTime>)>> {
+async fn race_row(ctx: &Ctx, race_id: i64) -> Res<Option<RaceRow>> {
     let conn = ctx.db.acquire().await?;
     let row = conn
         .query_opt(
-            "SELECT status, started_at FROM racing.races WHERE race_id = $1",
+            "SELECT status, race_class, started_at FROM racing.races WHERE race_id = $1",
             &[&race_id],
         )
         .await
         .context("load race status")?;
-    Ok(row.map(|row| (row.get(0), row.get(1))))
+    Ok(row.map(|row| RaceRow {
+        status: row.get(0),
+        race_class: row.get(1),
+        started_at: row.get(2),
+    }))
+}
+
+async fn cached_state(ctx: &Ctx, race_id: i64) -> Option<serde_json::Value> {
+    let mut redis = ctx.redis.clone();
+    let text: Option<String> = redis.get(state_key(race_id)).await.ok().flatten();
+    serde_json::from_str(&text?).ok()
 }
 
 async fn last_published_tick(ctx: &Ctx, race_id: i64) -> Option<u32> {
-    let mut redis = ctx.redis.clone();
-    let text: Option<String> = redis.get(state_key(race_id)).await.ok().flatten();
-    let value: serde_json::Value = serde_json::from_str(&text?).ok()?;
-    value["tick"]
-        .as_u64()
-        .and_then(|tick| u32::try_from(tick).ok())
+    let tick = cached_state(ctx, race_id).await?["tick"].as_u64()?;
+    u32::try_from(tick).ok()
 }
 
 async fn write_state(
@@ -163,9 +187,7 @@ async fn publish_lap_events(ctx: &Ctx, race_id: i64, tick: &ScriptTick) -> Res<(
             leader_entrant_id: event.id.clone().unwrap_or_default(),
             standings: standings(tick),
         });
-        ctx.producer
-            .publish_payload(RACE_TICKS, &race_id.to_string(), payload)
-            .await?;
+        publish(ctx, RACE_TICKS, race_id, payload).await?;
     }
     Ok(())
 }
@@ -173,11 +195,7 @@ async fn publish_lap_events(ctx: &Ctx, race_id: i64, tick: &ScriptTick) -> Res<(
 async fn publish_tick(ctx: &Ctx, clock: &Clock, tick: &ScriptTick) -> Res<()> {
     let race_id = clock.race_id;
     let message = Payload::RaceTick(tick_message(race_id, tick));
-    match ctx
-        .producer
-        .publish_payload(RACE_TICKS, &race_id.to_string(), message)
-        .await
-    {
+    match publish(ctx, RACE_TICKS, race_id, message).await {
         Ok(()) => metrics::tick_drift(
             &clock.race_class,
             clock.tick_time(tick.tick),
@@ -204,47 +222,27 @@ async fn start_race(ctx: &Ctx, clock: &Clock, laps: u32) -> Res<Start> {
         .await
         .context("set LIVE")?
     };
-    match started {
-        Some(row) => {
-            let started_at: SystemTime = row.get(0);
-            let payload = Payload::RaceStarted(RaceStarted {
-                race_id,
-                started_at: format_rfc3339(started_at),
-            });
-            ctx.producer
-                .publish_payload(RACE_LIFECYCLE, &race_id.to_string(), payload)
-                .await?;
-            metrics::start_delay(&clock.race_class, clock.start_at, SystemTime::now());
-            tracing::info!(raceId = %race_id, laps, "race {race_id} LIVE ({laps} laps)");
-            Ok(Start::Live)
-        }
-        None => match current_status(ctx, race_id)
-            .await?
-            .map(|(status, _)| status)
-            .as_deref()
-        {
-            Some("LIVE") => Ok(Start::AlreadyLive),
-            other => {
-                tracing::info!(raceId = %race_id, "race {race_id} not started (status {other:?})");
-                Ok(Start::Skipped)
-            }
-        },
+    if let Some(row) = started {
+        publish_started(ctx, race_id, row.get(0)).await?;
+        metrics::start_delay(&clock.race_class, clock.start_at, SystemTime::now());
+        tracing::info!(raceId = %race_id, laps, "race {race_id} LIVE ({laps} laps)");
+        return Ok(Start::Live);
     }
+    let status = race_row(ctx, race_id).await?.map(|race| race.status);
+    if status.as_deref() == Some("LIVE") {
+        return Ok(Start::AlreadyLive);
+    }
+    tracing::info!(raceId = %race_id, "race {race_id} not started (status {:?})", status.as_deref());
+    Ok(Start::Skipped)
 }
 
 async fn republish_started(ctx: &Ctx, clock: &Clock) -> Res<()> {
     let race_id = clock.race_id;
-    let started_at = current_status(ctx, race_id)
+    let started_at = race_row(ctx, race_id)
         .await?
-        .and_then(|(_, started_at)| started_at)
+        .and_then(|race| race.started_at)
         .unwrap_or(clock.start_at);
-    let payload = Payload::RaceStarted(RaceStarted {
-        race_id,
-        started_at: format_rfc3339(started_at),
-    });
-    ctx.producer
-        .publish_payload(RACE_LIFECYCLE, &race_id.to_string(), payload)
-        .await?;
+    publish_started(ctx, race_id, started_at).await?;
     tracing::info!(raceId = %race_id, "race {race_id}: re-published RaceStarted");
     Ok(())
 }
@@ -255,28 +253,25 @@ pub async fn run_race(
     start_at: SystemTime,
     cancelled: Arc<AtomicBool>,
 ) -> Res<()> {
-    let (initial_status, race_class) = race_header(&ctx, race_id)
-        .await?
-        .context("RACE_NOT_FOUND")?;
+    let race = race_row(&ctx, race_id).await?.context("RACE_NOT_FOUND")?;
     let loaded = load_script(&ctx, race_id).await?;
     let script = &loaded.script;
     let tick_ms = script.tick_ms.max(1);
     let finish_tick = script.result.finish_tick;
     let clock = Clock {
         race_id,
-        race_class,
+        race_class: race.race_class,
         start_at,
         start_text: format_rfc3339(start_at),
         tick_ms,
     };
-    let mut resuming = initial_status == "LIVE";
+    let mut resuming = race.status == "LIVE";
     if !resuming {
         sleep_until(start_at).await;
         if cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let span = root_span("broadcaster.start_race", "race-start", race_id);
-        span.record("race_class", clock.race_class.as_str());
+        let span = clock.span("broadcaster.start_race", "race-start");
         match traced(&span, start_race(&ctx, &clock, script.track.laps)).await? {
             Start::Live => {}
             Start::AlreadyLive => resuming = true,
@@ -288,30 +283,30 @@ pub async fn run_race(
     let wall_tick = u32::try_from(elapsed_tick)
         .unwrap_or(u32::MAX)
         .min(finish_tick);
-    let mut next_tick = 0;
-    if resuming {
+    let replay_from = if resuming {
         let last = last_published_tick(&ctx, race_id).await;
         if last.is_none() {
-            let span = root_span("broadcaster.republish_started", "race-start", race_id);
-            span.record("race_class", clock.race_class.as_str());
+            let span = clock.span("broadcaster.republish_started", "race-start");
             traced(&span, republish_started(&ctx, &clock)).await?;
         }
-        let gap_from = last.map_or(0, |tick| tick + 1);
-        for tick in script
-            .ticks
-            .iter()
-            .filter(|tick| tick.tick >= gap_from && tick.tick < wall_tick)
-        {
-            publish_lap_events(&ctx, race_id, tick).await?;
-        }
         tracing::info!(raceId = %race_id, "race {race_id} resumed at tick {elapsed_tick} (last published {last:?})");
-        next_tick = wall_tick;
-    } else if wall_tick > 10 {
-        for tick in script.ticks.iter().filter(|tick| tick.tick < wall_tick) {
-            publish_lap_events(&ctx, race_id, tick).await?;
+        Some(last.map_or(0, |tick| tick + 1))
+    } else {
+        (wall_tick > 10).then_some(0)
+    };
+    let next_tick = match replay_from {
+        Some(from) => {
+            for tick in script
+                .ticks
+                .iter()
+                .filter(|tick| (from..wall_tick).contains(&tick.tick))
+            {
+                publish_lap_events(&ctx, race_id, tick).await?;
+            }
+            wall_tick
         }
-        next_tick = wall_tick;
-    }
+        None => 0,
+    };
     for tick in script.ticks.iter().filter(|tick| tick.tick >= next_tick) {
         sleep_until(clock.tick_time(tick.tick)).await;
         if cancelled.load(Ordering::Relaxed) {
@@ -321,8 +316,7 @@ pub async fn run_race(
         }
         publish_tick(&ctx, &clock, tick).await?;
     }
-    let span = root_span("broadcaster.reveal", "settlement", race_id);
-    span.record("race_class", clock.race_class.as_str());
+    let span = clock.span("broadcaster.reveal", "settlement");
     traced(&span, finish(&ctx, race_id, &loaded, &clock.start_text)).await
 }
 
@@ -454,25 +448,36 @@ async fn finish(ctx: &Ctx, race_id: i64, loaded: &Loaded, start_text: &str) -> R
         .context("mark revealed")?;
     transaction.commit().await.context("commit reveal")?;
     drop(conn);
-    let finished_text = format_rfc3339(finished_at);
-    let message = finished_message(race_id, script, &hex::encode(&seed), &finished_text);
-    ctx.producer
-        .publish_payload(
-            RACE_LIFECYCLE,
-            &race_id.to_string(),
-            Payload::RaceFinished(message),
-        )
-        .await?;
-    if let Some(last) = script.ticks.last() {
-        write_state(ctx, race_id, "FINISHED", last, script.tick_ms, start_text).await;
-    }
+    announce_finished(ctx, race_id, script, &seed, finished_at, start_text).await?;
     let winner = result.order.first().cloned().unwrap_or_default();
     tracing::info!(raceId = %race_id, winner = %winner, "race {race_id} FINISHED: winner {winner} order {:?}", result.order);
     Ok(())
 }
 
+async fn announce_finished(
+    ctx: &Ctx,
+    race_id: i64,
+    script: &RaceScript,
+    seed: &[u8],
+    finished_at: SystemTime,
+    start_text: &str,
+) -> Res<()> {
+    let finished_text = format_rfc3339(finished_at);
+    let message = finished_message(race_id, script, &hex::encode(seed), &finished_text);
+    publish(ctx, RACE_LIFECYCLE, race_id, Payload::RaceFinished(message)).await?;
+    if let Some(last) = script.ticks.last() {
+        write_state(ctx, race_id, "FINISHED", last, script.tick_ms, start_text).await;
+    }
+    Ok(())
+}
+
 pub async fn republish_finished(ctx: &Ctx, race_id: i64) -> Res<()> {
-    let span = root_span("broadcaster.republish_finished", "settlement", race_id);
+    let span = root_span(
+        "broadcaster.republish_finished",
+        "settlement",
+        race_id,
+        None,
+    );
     traced(&span, republish_finished_in_span(ctx, race_id)).await
 }
 
@@ -495,39 +500,14 @@ async fn republish_finished_in_span(ctx: &Ctx, race_id: i64) -> Res<()> {
     let compressed: Vec<u8> = row.get(3);
     let race_class: String = row.get(4);
     tracing::Span::current().record("race_class", race_class.as_str());
-    let script =
-        RaceScript::from_json_bytes(&decompress(&compressed)?).map_err(|err| err.to_string())?;
-    let message = finished_message(
-        race_id,
-        &script,
-        &hex::encode(&seed),
-        &format_rfc3339(finished_at),
-    );
-    ctx.producer
-        .publish_payload(
-            RACE_LIFECYCLE,
-            &race_id.to_string(),
-            Payload::RaceFinished(message),
-        )
-        .await?;
-    if let Some(last) = script.ticks.last() {
-        write_state(
-            ctx,
-            race_id,
-            "FINISHED",
-            last,
-            script.tick_ms,
-            &format_rfc3339(start_at),
-        )
-        .await;
-    }
+    let script = RaceScript::from_json_bytes(&decompress(&compressed)?)?;
+    let start_text = format_rfc3339(start_at);
+    announce_finished(ctx, race_id, &script, &seed, finished_at, &start_text).await?;
     tracing::info!(raceId = %race_id, "race {race_id}: re-published RaceFinished");
     Ok(())
 }
 
 pub async fn state_status(ctx: &Ctx, race_id: i64) -> Option<String> {
-    let mut redis = ctx.redis.clone();
-    let text: Option<String> = redis.get(state_key(race_id)).await.ok().flatten();
-    let value: serde_json::Value = serde_json::from_str(&text?).ok()?;
-    value["status"].as_str().map(str::to_string)
+    let state = cached_state(ctx, race_id).await?;
+    state["status"].as_str().map(str::to_string)
 }

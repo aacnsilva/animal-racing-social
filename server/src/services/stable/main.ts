@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { isUniqueViolation, many, one, tx, type Client, type Queryable } from '../../lib/db.ts';
 import { entrantNumber, newId } from '../../lib/ids.ts';
-import { payload, runConsumer, Topics, type PayloadOf } from '../../lib/kafka.ts';
+import { payload, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import { instruments } from '../../lib/instruments.ts';
@@ -58,6 +58,18 @@ const baseOf = (row: AnimalRow): Stats => ({
   consistency: row.base_consistency,
 });
 
+type StableEvent = 'animalRecruited' | 'animalAged' | 'animalRetired';
+
+const publish = <C extends StableEvent>(client: Client, kind: C, value: PayloadOf<C>) =>
+  enqueue(client, 'stable', Topics.stableEvents, value.animalId, payload<StableEvent>(kind, value));
+
+async function recordDay(client: Client, animalId: string, careerDay: number, stage: string, stats: Stats) {
+  await client.query(
+    'INSERT INTO stable.animal_daily_stats (animal_id, day, career_day, life_stage, stats) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
+    [animalId, utcDay(), careerDay, stage, JSON.stringify(stats)],
+  );
+}
+
 async function recruit(client: Client, config: SpeciesConfig, initial: boolean): Promise<void> {
   const rookieEnd = config.lifeStages.PRIME[0];
   const careerDay = initial ? randomInt(Math.floor(config.maxCareerDays * 0.85)) : randomInt(Math.max(1, rookieEnd));
@@ -101,24 +113,9 @@ async function recruit(client: Client, config: SpeciesConfig, initial: boolean):
       name = attempt < 10 ? animalName(config.species) : `${animalName(config.species)} ${attempt}`;
     }
   }
-  await client.query(
-    'INSERT INTO stable.animal_daily_stats (animal_id, day, career_day, life_stage, stats) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
-    [animalId, utcDay(), careerDay, lifeStage(config, careerDay), JSON.stringify(current)],
-  );
+  await recordDay(client, animalId, careerDay, lifeStage(config, careerDay), current);
   instruments.stableChanges().add(1, { species: config.species, kind: 'recruited' });
-  await enqueue(
-    client,
-    'stable',
-    Topics.stableEvents,
-    animalId,
-    payload('animalRecruited', {
-      animalId,
-      species: config.species,
-      name,
-      base,
-      temperament,
-    }),
-  );
+  await publish(client, 'animalRecruited', { animalId, species: config.species, name, base, temperament });
 }
 
 async function ageAnimal(client: Client, config: SpeciesConfig, animal: AnimalRow, targetDay: number): Promise<void> {
@@ -130,23 +127,14 @@ async function ageAnimal(client: Client, config: SpeciesConfig, animal: AnimalRo
        cur_velocity = $4, cur_stamina = $5, cur_acceleration = $6, cur_consistency = $7 WHERE animal_id = $1`,
     [animal.animal_id, targetDay, stage, current.velocity, current.stamina, current.acceleration, current.consistency],
   );
-  await client.query(
-    'INSERT INTO stable.animal_daily_stats (animal_id, day, career_day, life_stage, stats) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
-    [animal.animal_id, utcDay(), targetDay, stage, JSON.stringify(current)],
-  );
-  await enqueue(
-    client,
-    'stable',
-    Topics.stableEvents,
-    animal.animal_id,
-    payload('animalAged', {
-      animalId: animal.animal_id,
-      ageWeeks: targetDay,
-      lifeStage: stage,
-      current,
-      careerDay: targetDay,
-    }),
-  );
+  await recordDay(client, animal.animal_id, targetDay, stage, current);
+  await publish(client, 'animalAged', {
+    animalId: animal.animal_id,
+    ageWeeks: targetDay,
+    lifeStage: stage,
+    current,
+    careerDay: targetDay,
+  });
   const reason = retirementReason(config, targetDay, factor);
   if (reason) await retire(client, animal, reason);
 }
@@ -161,17 +149,11 @@ export async function retire(
     [animal.animal_id, reason],
   );
   instruments.stableChanges().add(1, { species: animal.species, kind: `retired_${reason.toLowerCase()}` });
-  await enqueue(
-    client,
-    'stable',
-    Topics.stableEvents,
-    animal.animal_id,
-    payload('animalRetired', {
-      animalId: animal.animal_id,
-      reason,
-      careerStats: { races: animal.races, wins: animal.wins, podiums: animal.podiums },
-    }),
-  );
+  await publish(client, 'animalRetired', {
+    animalId: animal.animal_id,
+    reason,
+    careerStats: { races: animal.races, wins: animal.wins, podiums: animal.podiums },
+  });
 }
 
 async function maintainStable(runtime: Runtime): Promise<void> {
@@ -270,16 +252,10 @@ export async function start(): Promise<void> {
     return rows.map((row) => ({ value: row.target_pool_size, attributes: { species: row.species } }));
   });
   every(10 * MINUTE_MS, () => maintainStable(runtime), runtime, 'stable maintenance');
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'stable',
-      topics: [Topics.raceLifecycle],
-      pool: runtime.pool,
-      handler: async (envelope) => {
-        if (envelope.payload?.$case === 'raceFinished')
-          await onRaceFinished(runtime, envelope.eventId, envelope.payload.value);
-      },
-    }),
+  await runtime.consume(
+    'stable',
+    [Topics.raceLifecycle],
+    { raceFinished: (finished, envelope) => onRaceFinished(runtime, envelope.eventId, finished) },
+    { concurrency: 1 },
   );
 }

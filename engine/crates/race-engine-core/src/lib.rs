@@ -1,3 +1,33 @@
+macro_rules! bail {
+    ($kind:ident, $($message:tt)+) => {
+        return Err(crate::error::EngineError::$kind(format!($($message)+)))
+    };
+}
+
+macro_rules! keyed_enum {
+    ($(#[$meta:meta])* pub enum $name:ident { $($variant:ident => $key:literal),* $(,)? }) => {
+        $(#[$meta])*
+        pub enum $name {
+            $($variant),*
+        }
+
+        impl $name {
+            pub fn key(self) -> &'static str {
+                match self {
+                    $($name::$variant => $key),*
+                }
+            }
+
+            pub fn parse(text: &str) -> Option<$name> {
+                match text {
+                    $($key => Some($name::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 mod error;
 mod hidden;
 mod inputs;

@@ -1,25 +1,16 @@
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
-use ars_infra::telemetry::metrics::{race_class as class_label, seconds};
-use opentelemetry::KeyValue;
+use ars_infra::telemetry::metrics::{record_class, seconds};
 use opentelemetry::metrics::Histogram;
 
 const DRIFT_BUCKETS: [f64; 10] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
 const START_BUCKETS: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
 
-struct Instruments {
-    tick_drift: Histogram<f64>,
-    start_delay: Histogram<f64>,
-}
-
-fn instruments() -> &'static Instruments {
-    static INSTRUMENTS: OnceLock<Instruments> = OnceLock::new();
-    INSTRUMENTS.get_or_init(|| Instruments {
-        tick_drift: seconds("ars.broadcaster.tick_drift", &DRIFT_BUCKETS),
-        start_delay: seconds("ars.broadcaster.start_delay", &START_BUCKETS),
-    })
-}
+static TICK_DRIFT: LazyLock<Histogram<f64>> =
+    LazyLock::new(|| seconds("ars.broadcaster.tick_drift", &DRIFT_BUCKETS));
+static START_DELAY: LazyLock<Histogram<f64>> =
+    LazyLock::new(|| seconds("ars.broadcaster.start_delay", &START_BUCKETS));
 
 pub fn lateness(scheduled: SystemTime, published: SystemTime) -> f64 {
     published
@@ -29,17 +20,11 @@ pub fn lateness(scheduled: SystemTime, published: SystemTime) -> f64 {
 }
 
 pub fn tick_drift(race_class: &str, scheduled: SystemTime, published: SystemTime) {
-    instruments().tick_drift.record(
-        lateness(scheduled, published),
-        &[KeyValue::new("race_class", class_label(race_class))],
-    );
+    record_class(&TICK_DRIFT, race_class, lateness(scheduled, published));
 }
 
 pub fn start_delay(race_class: &str, start_at: SystemTime, published: SystemTime) {
-    instruments().start_delay.record(
-        lateness(start_at, published),
-        &[KeyValue::new("race_class", class_label(race_class))],
-    );
+    record_class(&START_DELAY, race_class, lateness(start_at, published));
 }
 
 #[cfg(test)]

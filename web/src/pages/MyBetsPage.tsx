@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { BetCard } from '../components/BetCard';
-import { Empty, ErrorNotice, Loading, Pager, SignInPrompt } from '../components/ui';
+import { Loading, PagedList, PageHead, SignInPrompt, Tabs } from '../components/ui';
 import { api, qs, useSession } from '../lib/api';
 import { onBet } from '../lib/app';
 import { usePaged } from '../lib/hooks';
@@ -36,45 +36,39 @@ export function MyBetsPage() {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <div className="eyebrow">Betting</div>
-          <h1>My bets</h1>
-          <p>
-            Singles and combos for the current and past seasons. Open bets can be cashed out while their markets trade.
-          </p>
-        </div>
-        <div className="tabs">
-          <button className={tab === 'open' ? 'active' : ''} onClick={() => setQuery({ tab: null })} data-tab="open">
-            Open
-          </button>
-          <button
-            className={tab === 'settled' ? 'active' : ''}
-            onClick={() => setQuery({ tab: 'settled' })}
-            data-tab="settled"
-          >
-            Settled
-          </button>
-        </div>
-      </div>
-      {paged.error ? <ErrorNotice error={paged.error} onRetry={paged.reload} /> : null}
-      {paged.loading && !paged.items.length ? (
-        <Loading />
-      ) : paged.items.length === 0 ? (
-        <Empty>
-          {tab === 'open' ? 'No open bets. ' : 'Nothing settled yet. '}
-          <Link to="/" className="link">
-            Find a race
-          </Link>
-        </Empty>
-      ) : (
-        <div className="cards bet-cards">
-          {paged.items.map((bet) => (
-            <BetCard key={bet.id} bet={bet} races={races} cashout="manual" />
-          ))}
-        </div>
-      )}
-      <Pager hasMore={paged.hasMore} loading={paged.loading} onMore={paged.loadMore} />
+      <PageHead
+        eyebrow="Betting"
+        title="My bets"
+        text="Singles and combos for the current and past seasons. Open bets can be cashed out while their markets trade."
+      >
+        <Tabs
+          options={[
+            ['open', 'Open'],
+            ['settled', 'Settled'],
+          ]}
+          value={tab}
+          onChange={(next) => setQuery({ tab: next === 'open' ? null : next })}
+        />
+      </PageHead>
+      <PagedList
+        paged={paged}
+        empty={
+          <>
+            {tab === 'open' ? 'No open bets. ' : 'Nothing settled yet. '}
+            <Link to="/" className="link">
+              Find a race
+            </Link>
+          </>
+        }
+      >
+        {(bets) => (
+          <div className="cards bet-cards">
+            {bets.map((bet) => (
+              <BetCard key={bet.id} bet={bet} races={races} cashout="manual" />
+            ))}
+          </div>
+        )}
+      </PagedList>
     </div>
   );
 }

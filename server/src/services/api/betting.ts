@@ -1,6 +1,6 @@
 import { settings } from '../../lib/config.ts';
-import { isUniqueViolation, one, tx } from '../../lib/db.ts';
-import { accepted, ApiError, pathId, Reply, v, type Ctx, type Router } from '../../lib/http.ts';
+import { isUniqueViolation, many, one, tx } from '../../lib/db.ts';
+import { accepted, ApiError, found, pathId, Reply, v, type Body, type Ctx, type Router } from '../../lib/http.ts';
 import { entrantKey, entrantNumber, newId, shardOf } from '../../lib/ids.ts';
 import { walletApi } from '../../lib/internal.ts';
 import { payload, Topics } from '../../lib/kafka.ts';
@@ -42,6 +42,8 @@ type ValidLeg = {
   selection: Selection;
 };
 
+type PricedLeg = ValidLeg & { acceptedPrice: number; priceVersion: number };
+
 function parseSelection(raw: unknown, field = 'selection'): Selection {
   const value = v.obj(raw, field);
   if (Array.isArray(value.order)) {
@@ -54,6 +56,8 @@ function parseSelection(raw: unknown, field = 'selection'): Selection {
   return { entrantId: v.str(value.entrantId, `${field}.entrantId`) };
 }
 
+const policyOf = (body: Body) => v.oneOf(body.acceptPriceChanges ?? 'NONE', 'acceptPriceChanges', POLICIES);
+
 function selectionOf(leg: ValidLeg) {
   return 'order' in leg.selection ? { order: leg.selection.order } : { entrantId: leg.selection.entrantId, order: [] };
 }
@@ -62,7 +66,7 @@ async function validateLeg(deps: Deps, marketId: string, selection: Selection): 
   const market = await one(
     deps.pool,
     `SELECT m.market_id, m.type, m.status, m.race_id, r.status AS race_status, r.season_id, r.betting_closes_at, r.start_at, r.tick_ms, s.status AS season_status
-     FROM market.markets m JOIN racing.races r USING (race_id) JOIN season.seasons s ON s.season_id = r.season_id WHERE m.market_id = $1`,
+   FROM market.markets m JOIN racing.races r USING (race_id) JOIN season.seasons s ON s.season_id = r.season_id WHERE m.market_id = $1`,
     [marketId],
   );
   if (!market) throw new ApiError(404, 'NOT_FOUND', 'Unknown market');
@@ -74,11 +78,10 @@ async function validateLeg(deps: Deps, marketId: string, selection: Selection): 
   const live = market.race_status === 'LIVE';
   if (market.status !== 'OPEN' || (!preRace && !live))
     throw new ApiError(409, 'BETTING_CLOSED', 'Betting is closed for this market');
-  const entrants = new Set(
-    (
-      await deps.pool.query('SELECT entrant_id FROM racing.race_entrants WHERE race_id = $1', [market.race_id])
-    ).rows.map((row) => entrantKey(row.entrant_id)),
-  );
+  const rows = await many(deps.pool, 'SELECT entrant_id FROM racing.race_entrants WHERE race_id = $1', [
+    market.race_id,
+  ]);
+  const entrants = new Set(rows.map((row) => entrantKey(row.entrant_id)));
   let entrantId: number | null = null;
   let tricastOrder: number[] | null = null;
   if (market.type === 'TRICAST') {
@@ -107,6 +110,37 @@ async function validateLeg(deps: Deps, marketId: string, selection: Selection): 
     tricastOrder,
     selection,
   };
+}
+
+async function parseLegs<T>(
+  deps: Deps,
+  rawLegs: unknown[],
+  build: (leg: ValidLeg, body: Body, field: string) => Promise<T> | T,
+): Promise<T[]> {
+  const legs: T[] = [];
+  for (const [index, raw] of rawLegs.entries()) {
+    const field = `legs[${index}]`;
+    const body = v.obj(raw, field);
+    const marketId = v.id(body.marketId, `${field}.marketId`);
+    const leg = await validateLeg(deps, marketId, parseSelection(body.selection, `${field}.selection`));
+    legs.push(await build(leg, body, `${field}.`));
+  }
+  return legs;
+}
+
+function priced(leg: ValidLeg, body: Body, prefix = ''): PricedLeg {
+  const acceptedPrice = v.num(body.acceptedPrice, `${prefix}acceptedPrice`, { min: 1 });
+  return { ...leg, acceptedPrice, priceVersion: v.int(body.priceVersion, `${prefix}priceVersion`, { min: 0 }) };
+}
+
+async function cashableBet(deps: Deps, userId: string, betId: string) {
+  const bet = await one(deps.pool, 'SELECT stake, status FROM betting.bets WHERE user_id = $1 AND bet_id = $2', [
+    userId,
+    betId,
+  ]);
+  if (!bet) throw new ApiError(404, 'NOT_FOUND', 'Unknown bet');
+  if (bet.status !== 'ACCEPTED') throw new ApiError(409, 'NOT_CASHABLE', 'Only open accepted bets can be cashed out');
+  return bet;
 }
 
 async function currentLegPrice(
@@ -160,13 +194,8 @@ async function existingByKey(deps: Deps, userId: string, key: string) {
 }
 
 function stakeOf(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1)
-    throw new ApiError(
-      422,
-      'STAKE_OUT_OF_RANGE',
-      `Stake must be a whole number of points, between 1 and ${MAX_POINTS}`,
-    );
-  return raw;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return raw;
+  throw new ApiError(422, 'STAKE_OUT_OF_RANGE', `Stake must be a whole number of points, between 1 and ${MAX_POINTS}`);
 }
 
 async function insertBet(
@@ -175,7 +204,7 @@ async function insertBet(
   key: string,
   stake: number,
   policy: string,
-  legs: (ValidLeg & { acceptedPrice: number; priceVersion: number })[],
+  legs: PricedLeg[],
 ): Promise<Reply> {
   const betId = newId(shardOf(userId));
   const type = legs.length === 1 ? 'SINGLE' : 'COMBO';
@@ -205,54 +234,42 @@ async function insertBet(
           ],
         );
       }
-      if (type === 'SINGLE') {
-        const leg = legs[0];
-        const acceptAtTick = leg.live && leg.tick !== null ? leg.tick + settings.acceptDelayTicks : undefined;
-        await enqueue(
-          client,
-          'betting',
-          Topics.betCommands,
-          leg.raceId,
-          payload('betRequested', {
-            betId,
-            userId,
-            marketId: leg.marketId,
-            raceId: leg.raceId,
-            seasonId: leg.seasonId,
-            selection: selectionOf(leg),
-            stake: String(stake),
-            acceptedPrice: leg.acceptedPrice,
-            priceVersion: leg.priceVersion,
-            acceptPriceChanges: policy,
-            requestedAtTick: leg.tick ?? undefined,
-            acceptAtTick,
-            acceptAtMs: String(acceptAtTick === undefined ? 0 : leg.startAt.getTime() + acceptAtTick * leg.tickMs),
-          }),
-        );
-      } else {
-        await enqueue(
-          client,
-          'betting',
-          Topics.betCommands,
-          betId,
-          payload('comboRequested', {
-            betId,
-            userId,
-            seasonId: legs[0].seasonId,
-            stake: String(stake),
-            acceptPriceChanges: policy,
-            legs: legs.map((leg, index) => ({
-              legNo: index + 1,
+      const leg = legs[0];
+      const acceptAtTick = leg.live && leg.tick !== null ? leg.tick + settings.acceptDelayTicks : undefined;
+      const command =
+        type === 'SINGLE'
+          ? payload('betRequested', {
+              betId,
+              userId,
               marketId: leg.marketId,
               raceId: leg.raceId,
+              seasonId: leg.seasonId,
               selection: selectionOf(leg),
+              stake: String(stake),
               acceptedPrice: leg.acceptedPrice,
               priceVersion: leg.priceVersion,
-            })),
-            acceptAtMs: String(anyLive ? Date.now() + delayMs : 0),
-          }),
-        );
-      }
+              acceptPriceChanges: policy,
+              requestedAtTick: leg.tick ?? undefined,
+              acceptAtTick,
+              acceptAtMs: String(acceptAtTick === undefined ? 0 : leg.startAt.getTime() + acceptAtTick * leg.tickMs),
+            })
+          : payload('comboRequested', {
+              betId,
+              userId,
+              seasonId: leg.seasonId,
+              stake: String(stake),
+              acceptPriceChanges: policy,
+              legs: legs.map((combo, index) => ({
+                legNo: index + 1,
+                marketId: combo.marketId,
+                raceId: combo.raceId,
+                selection: selectionOf(combo),
+                acceptedPrice: combo.acceptedPrice,
+                priceVersion: combo.priceVersion,
+              })),
+              acceptAtMs: String(anyLive ? Date.now() + delayMs : 0),
+            });
+      await enqueue(client, 'betting', Topics.betCommands, type === 'SINGLE' ? leg.raceId : betId, command);
     });
   } catch (error) {
     if (!isUniqueViolation(error)) throw error;
@@ -270,16 +287,29 @@ async function insertBet(
 }
 
 export function bettingRoutes(router: Router, deps: Deps): void {
-  router.get('/v1/markets/:marketId', async (ctx) => {
-    const market = await loadMarket(deps.pool, deps.redis, pathId(ctx, 'marketId'));
-    if (!market) throw new ApiError(404, 'NOT_FOUND', 'Unknown market');
-    return market;
-  });
+  const placeBet = (
+    path: string,
+    parse: (ctx: Ctx, body: Body) => Promise<{ stake: number; policy: string; legs: PricedLeg[] }>,
+  ) =>
+    router.post(path, async (ctx) => {
+      const user = await requireActiveUser(ctx, deps);
+      await rateLimit(ctx, deps, 'bet');
+      return idempotent(ctx, deps, user.userId, async (key) => {
+        const existing = await existingByKey(deps, user.userId, key);
+        if (existing) return accepted(existing);
+        const { stake, policy, legs } = await parse(ctx, await ctx.body());
+        await ensureFunds(deps, user.userId, legs[0].seasonId, stake);
+        return insertBet(deps, user.userId, key, stake, policy, legs);
+      });
+    });
+
+  router.get('/v1/markets/:marketId', async (ctx) =>
+    found(await loadMarket(deps.pool, deps.redis, pathId(ctx, 'marketId')), 'Unknown market'),
+  );
 
   router.post('/v1/markets/:marketId/quotes', async (ctx) => {
     const marketId = pathId(ctx, 'marketId');
-    const body = await ctx.body();
-    const selection = parseSelection(body);
+    const selection = parseSelection(await ctx.body());
     if (!('order' in selection)) throw new ApiError(422, 'INVALID_SELECTION', 'Quotes are for tricast orders');
     const market = await one(deps.pool, 'SELECT type FROM market.markets WHERE market_id = $1', [marketId]);
     if (!market) throw new ApiError(404, 'NOT_FOUND', 'Unknown market');
@@ -291,36 +321,16 @@ export function bettingRoutes(router: Router, deps: Deps): void {
     return { price: quote.price, probability: quote.probability, priceVersion: price.version };
   });
 
-  router.post('/v1/markets/:marketId/bets', async (ctx) => {
-    const user = await requireActiveUser(ctx, deps);
-    await rateLimit(ctx, deps, 'bet');
-    return idempotent(ctx, deps, user.userId, async (key) => {
-      const existing = await existingByKey(deps, user.userId, key);
-      if (existing) return accepted(existing);
-      const body = await ctx.body();
-      const stake = stakeOf(body.stake);
-      const leg = await validateLeg(deps, pathId(ctx, 'marketId'), parseSelection(body.selection));
-      const acceptedPrice = v.num(body.acceptedPrice, 'acceptedPrice', { min: 1 });
-      const priceVersion = v.int(body.priceVersion, 'priceVersion', { min: 0 });
-      const policy = v.oneOf(body.acceptPriceChanges ?? 'NONE', 'acceptPriceChanges', POLICIES);
-      await ensureFunds(deps, user.userId, leg.seasonId, stake);
-      return insertBet(deps, user.userId, key, stake, policy, [{ ...leg, acceptedPrice, priceVersion }]);
-    });
+  placeBet('/v1/markets/:marketId/bets', async (ctx, body) => {
+    const stake = stakeOf(body.stake);
+    const leg = await validateLeg(deps, pathId(ctx, 'marketId'), parseSelection(body.selection));
+    const legs = [priced(leg, body)];
+    return { stake, policy: policyOf(body), legs };
   });
 
   router.post('/v1/bets/combos/quote', async (ctx) => {
-    const body = await ctx.body();
-    const rawLegs = v.arr(body.legs, 'legs', { min: 1, max: 20 });
-    const legs = [];
-    for (const [index, raw] of rawLegs.entries()) {
-      const legBody = v.obj(raw, `legs[${index}]`);
-      const leg = await validateLeg(
-        deps,
-        v.id(legBody.marketId, `legs[${index}].marketId`),
-        parseSelection(legBody.selection, `legs[${index}].selection`),
-      );
-      legs.push({ leg, ...(await currentLegPrice(deps, leg)) });
-    }
+    const rawLegs = v.arr((await ctx.body()).legs, 'legs', { min: 1, max: 20 });
+    const legs = await parseLegs(deps, rawLegs, async (leg) => ({ leg, ...(await currentLegPrice(deps, leg)) }));
     const violation = comboViolation(
       legs.map(({ leg }) => leg),
       settings.comboMaxLegs,
@@ -332,60 +342,27 @@ export function bettingRoutes(router: Router, deps: Deps): void {
     };
   });
 
-  router.post('/v1/bets/combos', async (ctx) => {
-    const user = await requireActiveUser(ctx, deps);
-    await rateLimit(ctx, deps, 'bet');
-    return idempotent(ctx, deps, user.userId, async (key) => {
-      const existing = await existingByKey(deps, user.userId, key);
-      if (existing) return accepted(existing);
-      const body = await ctx.body();
-      const stake = stakeOf(body.stake);
-      const rawLegs = v.arr(body.legs, 'legs', { min: 2 });
-      if (rawLegs.length > settings.comboMaxLegs)
-        throw new ApiError(422, 'COMBO_TOO_MANY_LEGS', `A combo can have at most ${settings.comboMaxLegs} legs`);
-      const legs = [];
-      for (const [index, raw] of rawLegs.entries()) {
-        const legBody = v.obj(raw, `legs[${index}]`);
-        const leg = await validateLeg(
-          deps,
-          v.id(legBody.marketId, `legs[${index}].marketId`),
-          parseSelection(legBody.selection, `legs[${index}].selection`),
-        );
-        legs.push({
-          ...leg,
-          acceptedPrice: v.num(legBody.acceptedPrice, `legs[${index}].acceptedPrice`, { min: 1 }),
-          priceVersion: v.int(legBody.priceVersion, `legs[${index}].priceVersion`, { min: 0 }),
-        });
-      }
-      const violation = comboViolation(legs, settings.comboMaxLegs);
-      if (violation) throw new ApiError(422, violation, 'Combo rules violated');
-      const policy = v.oneOf(body.acceptPriceChanges ?? 'NONE', 'acceptPriceChanges', POLICIES);
-      await ensureFunds(deps, user.userId, legs[0].seasonId, stake);
-      return insertBet(deps, user.userId, key, stake, policy, legs);
-    });
+  placeBet('/v1/bets/combos', async (_ctx, body) => {
+    const stake = stakeOf(body.stake);
+    const rawLegs = v.arr(body.legs, 'legs', { min: 2 });
+    if (rawLegs.length > settings.comboMaxLegs)
+      throw new ApiError(422, 'COMBO_TOO_MANY_LEGS', `A combo can have at most ${settings.comboMaxLegs} legs`);
+    const legs = await parseLegs(deps, rawLegs, priced);
+    const violation = comboViolation(legs, settings.comboMaxLegs);
+    if (violation) throw new ApiError(422, violation, 'Combo rules violated');
+    return { stake, policy: policyOf(body), legs };
   });
 
-  router.get('/v1/bets/:betId', async (ctx) => {
-    const bet = await loadBet(deps.pool, requireUser(ctx).userId, pathId(ctx, 'betId'));
-    if (!bet) throw new ApiError(404, 'NOT_FOUND', 'Unknown bet');
-    return bet;
-  });
+  router.get('/v1/bets/:betId', async (ctx) =>
+    found(await loadBet(deps.pool, requireUser(ctx).userId, pathId(ctx, 'betId')), 'Unknown bet'),
+  );
 
   router.get('/v1/bets/:betId/cashout', async (ctx) => {
     const { userId } = requireUser(ctx);
     const betId = pathId(ctx, 'betId');
-    const bet = await one(deps.pool, 'SELECT stake, status FROM betting.bets WHERE user_id = $1 AND bet_id = $2', [
-      userId,
-      betId,
-    ]);
-    if (!bet) throw new ApiError(404, 'NOT_FOUND', 'Unknown bet');
-    if (bet.status !== 'ACCEPTED') throw new ApiError(409, 'NOT_CASHABLE', 'Only open accepted bets can be cashed out');
-    const result = await issueQuote(
-      deps.redis,
-      deps.pool,
-      { userId, betId, stake: Number(bet.stake) },
-      await loadLegs(deps.pool, userId, betId),
-    );
+    const bet = await cashableBet(deps, userId, betId);
+    const legs = await loadLegs(deps.pool, userId, betId);
+    const result = await issueQuote(deps.redis, deps.pool, { userId, betId, stake: Number(bet.stake) }, legs);
     if (!result.ok)
       throw new ApiError(
         409,
@@ -396,36 +373,30 @@ export function bettingRoutes(router: Router, deps: Deps): void {
   });
 
   router.post('/v1/bets/:betId/cashout', async (ctx) => {
-    const user = await requireActiveUser(ctx, deps);
+    const { userId } = await requireActiveUser(ctx, deps);
     await rateLimit(ctx, deps, 'bet');
     const betId = pathId(ctx, 'betId');
-    return idempotent(ctx, deps, user.userId, async (key) => {
+    return idempotent(ctx, deps, userId, async (key) => {
       const body = await ctx.body();
       const quoteId = v.str(body.quoteId, 'quoteId');
       const minAmount = v.int(body.minAmount, 'minAmount', { min: 0 });
-      const bet = await one(deps.pool, 'SELECT status FROM betting.bets WHERE user_id = $1 AND bet_id = $2', [
-        user.userId,
-        betId,
-      ]);
-      if (!bet) throw new ApiError(404, 'NOT_FOUND', 'Unknown bet');
-      if (bet.status !== 'ACCEPTED')
-        throw new ApiError(409, 'NOT_CASHABLE', 'Only open accepted bets can be cashed out');
+      await cashableBet(deps, userId, betId);
       const pending = await one(
         deps.pool,
         `SELECT 1 FROM betting.cashouts WHERE user_id = $1 AND bet_id = $2 AND status = 'PENDING'`,
-        [user.userId, betId],
+        [userId, betId],
       );
       if (pending) throw new ApiError(409, 'CONFLICT', 'A cash-out is already pending for this bet');
-      const quote = await quoteStillValid(deps.redis, quoteId, betId, user.userId);
+      const quote = await quoteStillValid(deps.redis, quoteId, betId, userId);
       if (!quote) throw new ApiError(409, 'QUOTE_EXPIRED', 'Prices moved; request a new cash-out quote');
-      const legs = await loadLegs(deps.pool, user.userId, betId);
-      const cashoutId = newId(shardOf(user.userId));
+      const legs = await loadLegs(deps.pool, userId, betId);
+      const cashoutId = newId(shardOf(userId));
       const acceptAtTick = quote.live && quote.tick !== null ? quote.tick + settings.acceptDelayTicks : undefined;
       await tx(deps.pool, async (client) => {
         await client.query(
           `INSERT INTO betting.cashouts (user_id, bet_id, cashout_id, quote_id, quoted_amount, min_amount, status, idempotency_key)
            VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7)`,
-          [user.userId, betId, cashoutId, quoteId, quote.amount, minAmount, key],
+          [userId, betId, cashoutId, quoteId, quote.amount, minAmount, key],
         );
         await enqueue(
           client,
@@ -434,7 +405,7 @@ export function bettingRoutes(router: Router, deps: Deps): void {
           legs[0]?.race_id ?? betId,
           payload('cashOutRequested', {
             betId,
-            userId: user.userId,
+            userId,
             cashoutId,
             quoteId,
             minAmount: String(minAmount),
@@ -444,7 +415,7 @@ export function bettingRoutes(router: Router, deps: Deps): void {
           }),
         );
       });
-      return accepted(await loadBet(deps.pool, user.userId, betId));
+      return accepted(await loadBet(deps.pool, userId, betId));
     });
   });
 }

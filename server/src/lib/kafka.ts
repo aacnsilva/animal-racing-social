@@ -9,6 +9,7 @@ import {
   counter,
   extractContext,
   failSpan,
+  headerStrings,
   histogram,
   setIdAttributes,
   SpanKind,
@@ -44,13 +45,6 @@ export function payload<C extends PayloadCase>(kind: C, value: PayloadValues[C])
   return { $case: kind, value };
 }
 
-export function payloadIn<const C extends PayloadCase>(
-  event: Payload | undefined,
-  cases: readonly C[],
-): event is Extract<Payload, { $case: C }> {
-  return event !== undefined && cases.some((kind) => kind === event.$case);
-}
-
 export function typeName(kind: PayloadCase): string {
   return kind[0].toUpperCase() + kind.slice(1);
 }
@@ -64,10 +58,6 @@ export function encodeEnvelope(body: Payload): Buffer {
     payload: body,
   };
   return Buffer.from(Envelope.encode(envelope).finish());
-}
-
-export function decodeEnvelope(bytes: Uint8Array): Envelope {
-  return Envelope.decode(bytes);
 }
 
 export function createKafka(clientId: string): Kafka {
@@ -112,17 +102,6 @@ const processDuration = () =>
 const retries = () => counter('ars.consumer.retries', 'Kafka handler retries');
 const deadLettered = () => counter('ars.consumer.dead_lettered', 'Kafka messages moved to the DLQ');
 
-type RawHeaders = Record<string, Buffer | string | (Buffer | string)[] | undefined>;
-
-function headerStrings(headers: RawHeaders | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers ?? {})) {
-    const first = Array.isArray(value) ? value[0] : value;
-    if (first !== undefined) result[key] = first.toString();
-  }
-  return result;
-}
-
 export async function runConsumer(options: ConsumerOptions): Promise<Consumer> {
   const consumer = options.kafka.consumer({ groupId: options.groupId, allowAutoTopicCreation: false });
   await consumer.connect();
@@ -139,7 +118,7 @@ export async function runConsumer(options: ConsumerOptions): Promise<Consumer> {
       const started = performance.now();
       let envelope: Envelope;
       try {
-        envelope = decodeEnvelope(value);
+        envelope = Envelope.decode(value);
       } catch (error) {
         await deadLetter(options, meta, value, null, error, headers);
         return;

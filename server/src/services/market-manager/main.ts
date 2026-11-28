@@ -3,7 +3,7 @@ import { settings } from '../../lib/config.ts';
 import { many, one, tx, type Client } from '../../lib/db.ts';
 import { entrantKey, entrantNumber, newId } from '../../lib/ids.ts';
 import { oddsEngine } from '../../lib/internal.ts';
-import { payload, payloadIn, runConsumer, Topics, type Payload, type PayloadOf } from '../../lib/kafka.ts';
+import { payload, Topics, type Payload, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import { marketTransition } from '../../lib/instruments.ts';
@@ -33,17 +33,22 @@ type MarketState = {
 
 type RaceState = { raceId: string; laps: number; lapLength: number; tickMs: number; markets: Map<string, MarketState> };
 
-type MarketRow = { market_id: string; type: MarketType; params: Record<string, number>; status: string };
+type MarketRow = {
+  market_id: string;
+  race_id: string;
+  type: MarketType;
+  params: Record<string, number>;
+  status: string;
+  price_version: number;
+  closes_rule: { at?: string } | null;
+};
+
+type MarketRef = Pick<MarketRow, 'market_id' | 'type'> & { price_version?: number };
 
 type PricePoint = [number, Record<string, number>];
 
-type MarketEventKind =
-  | 'marketOpened'
-  | 'marketSuspended'
-  | 'marketResumed'
-  | 'marketClosed'
-  | 'marketResulted'
-  | 'marketVoided';
+const publish = (client: Client, raceId: string, event: Payload) =>
+  enqueue(client, 'market', Topics.marketEvents, raceId, event);
 
 export class MarketManager {
   runtime: Runtime;
@@ -73,30 +78,80 @@ export class MarketManager {
       laps: race.laps,
       lapLength: Number(race.lap_length),
       tickMs: race.tick_ms,
-      markets: new Map(),
+      markets: new Map(
+        markets.map((row) => [
+          row.market_id,
+          {
+            id: row.market_id,
+            type: row.type,
+            params: row.params,
+            status: row.status,
+            closesAtLap: row.closes_at_lap,
+            ticksBeforeCheckpoint: row.closes_rule?.ticksBeforeCheckpoint ?? null,
+            suspendReason: row.suspend_reason,
+            suspendedUntilTick: 0,
+          },
+        ]),
+      ),
     };
-    for (const row of markets) {
-      state.markets.set(row.market_id, {
-        id: row.market_id,
-        type: row.type,
-        params: row.params,
-        status: row.status,
-        closesAtLap: row.closes_at_lap,
-        ticksBeforeCheckpoint: row.closes_rule?.ticksBeforeCheckpoint ?? null,
-        suspendReason: row.suspend_reason,
-        suspendedUntilTick: 0,
-      });
-    }
     this.races.set(raceId, state);
     return state;
   }
 
-  async publishMarket(
+  async inRace(raceId: string, fn: (client: Client) => Promise<void>): Promise<void> {
+    await tx(this.pool, fn);
+    this.races.delete(raceId);
+  }
+
+  async close(
     client: Client,
     raceId: string,
-    event: Extract<Payload, { $case: MarketEventKind }>,
+    market: MarketRef,
+    from: string,
+    reason: string,
+    tick: number | null = 0,
   ): Promise<void> {
-    await enqueue(client, 'market', Topics.marketEvents, raceId, event);
+    await client.query(
+      `UPDATE market.markets SET status = 'CLOSED', closed_at = now(), suspend_reason = NULL WHERE market_id = $1 AND status IN ('PENDING', 'OPEN', 'SUSPENDED')`,
+      [market.market_id],
+    );
+    marketTransition(market.type, from, 'CLOSED', reason);
+    if (tick !== null)
+      await publish(client, raceId, payload('marketClosed', { marketId: market.market_id, raceId, tick }));
+  }
+
+  async suspend(
+    client: Client,
+    raceId: string,
+    market: MarketRef,
+    reason: 'LOCK' | 'INCIDENT' | 'MANUAL',
+    tick = 0,
+  ): Promise<void> {
+    await client.query(
+      `UPDATE market.markets SET status = 'SUSPENDED', suspend_reason = $2 WHERE market_id = $1 AND status = 'OPEN'`,
+      [market.market_id, reason],
+    );
+    marketTransition(market.type, 'OPEN', 'SUSPENDED', reason.toLowerCase());
+    await publish(client, raceId, payload('marketSuspended', { marketId: market.market_id, raceId, tick, reason }));
+  }
+
+  async resume(client: Client, raceId: string, market: MarketRef, reason: string, tick = 0): Promise<void> {
+    await client.query(
+      `UPDATE market.markets SET status = 'OPEN', suspend_reason = NULL WHERE market_id = $1 AND status = 'SUSPENDED'`,
+      [market.market_id],
+    );
+    marketTransition(market.type, 'SUSPENDED', 'OPEN', reason);
+    const price = await readPrice(this.runtime.redis, client, market.market_id);
+    await publish(
+      client,
+      raceId,
+      payload('marketResumed', {
+        marketId: market.market_id,
+        raceId,
+        tick,
+        priceVersion: price?.version ?? market.price_version ?? 1,
+      }),
+    );
   }
 
   async snapshot(client: Client, marketId: string, kind: 'OPENING' | 'AT_LOCK' | 'AT_START'): Promise<void> {
@@ -118,7 +173,7 @@ export class MarketManager {
     marketTransition(row.type, 'PENDING', 'OPEN', reason);
     const price = (await dbPrice(client, marketId))!;
     await writePrice(this.runtime.redis, marketId, price);
-    await this.publishMarket(
+    await publish(
       client,
       raceId,
       payload('marketOpened', {
@@ -199,7 +254,7 @@ export class MarketManager {
   }
 
   async onOpened(raceId: string): Promise<void> {
-    await tx(this.pool, async (client) => {
+    await this.inRace(raceId, async (client) => {
       const pending = await many(
         client,
         `SELECT market_id FROM market.markets WHERE race_id = $1 AND status = 'PENDING' AND opens_rule->>'at' = 'OPEN' FOR UPDATE`,
@@ -210,95 +265,47 @@ export class MarketManager {
         await this.snapshot(client, market.market_id, 'OPENING');
       }
     });
-    this.races.delete(raceId);
-  }
-
-  async raceStatus(client: Client, raceId: string): Promise<string | null> {
-    return (await one(client, 'SELECT status FROM racing.races WHERE race_id = $1', [raceId]))?.status ?? null;
   }
 
   async onLocked(raceId: string): Promise<void> {
-    await tx(this.pool, async (client) => {
-      const started = (await this.raceStatus(client, raceId)) !== 'LOCKED';
-      const open = await many(
+    await this.inRace(raceId, async (client) => {
+      const race = await one(client, 'SELECT status FROM racing.races WHERE race_id = $1', [raceId]);
+      const started = race?.status !== 'LOCKED';
+      const open = await many<MarketRow>(
         client,
         `SELECT * FROM market.markets WHERE race_id = $1 AND status = 'OPEN' FOR UPDATE`,
         [raceId],
       );
       for (const market of open) {
         await this.snapshot(client, market.market_id, 'AT_LOCK');
-        if (market.closes_rule?.at === 'LOCK') {
-          await client.query(`UPDATE market.markets SET status = 'CLOSED', closed_at = now() WHERE market_id = $1`, [
-            market.market_id,
-          ]);
-          marketTransition(market.type, 'OPEN', 'CLOSED', 'lock');
-          await this.publishMarket(
-            client,
-            raceId,
-            payload('marketClosed', { marketId: market.market_id, raceId, tick: 0 }),
-          );
-        } else if (!started) {
-          await client.query(
-            `UPDATE market.markets SET status = 'SUSPENDED', suspend_reason = 'LOCK' WHERE market_id = $1`,
-            [market.market_id],
-          );
-          marketTransition(market.type, 'OPEN', 'SUSPENDED', 'lock');
-          await this.publishMarket(
-            client,
-            raceId,
-            payload('marketSuspended', { marketId: market.market_id, raceId, tick: 0, reason: 'LOCK' }),
-          );
-        }
+        if (market.closes_rule?.at === 'LOCK') await this.close(client, raceId, market, 'OPEN', 'lock');
+        else if (!started) await this.suspend(client, raceId, market, 'LOCK');
       }
     });
-    this.races.delete(raceId);
   }
 
   async onStarted(raceId: string): Promise<void> {
-    await tx(this.pool, async (client) => {
-      const locked = await many(
+    await this.inRace(raceId, async (client) => {
+      const locked = await many<MarketRow>(
         client,
         `SELECT * FROM market.markets WHERE race_id = $1 AND status = 'SUSPENDED' AND suspend_reason = 'LOCK' FOR UPDATE`,
         [raceId],
       );
-      for (const market of locked) {
-        await client.query(`UPDATE market.markets SET status = 'OPEN', suspend_reason = NULL WHERE market_id = $1`, [
-          market.market_id,
-        ]);
-        marketTransition(market.type, 'SUSPENDED', 'OPEN', 'start');
-        const price = await readPrice(this.runtime.redis, client, market.market_id);
-        await this.publishMarket(
-          client,
-          raceId,
-          payload('marketResumed', {
-            marketId: market.market_id,
-            raceId,
-            tick: 0,
-            priceVersion: price?.version ?? market.price_version,
-          }),
-        );
-      }
-      const pending = await many(
+      for (const market of locked) await this.resume(client, raceId, market, 'start');
+      const pending = await many<MarketRow>(
         client,
         `SELECT market_id, type, closes_rule FROM market.markets WHERE race_id = $1 AND status = 'PENDING' FOR UPDATE`,
         [raceId],
       );
       for (const market of pending) {
-        if (market.closes_rule?.at === 'LOCK') {
-          await client.query(`UPDATE market.markets SET status = 'CLOSED', closed_at = now() WHERE market_id = $1`, [
-            market.market_id,
-          ]);
-          marketTransition(market.type, 'PENDING', 'CLOSED', 'late');
-        } else {
-          await this.openMarket(client, raceId, market.market_id, 'start');
-        }
+        if (market.closes_rule?.at === 'LOCK') await this.close(client, raceId, market, 'PENDING', 'late', null);
+        else await this.openMarket(client, raceId, market.market_id, 'start');
       }
       const open = await many(client, `SELECT market_id FROM market.markets WHERE race_id = $1 AND status = 'OPEN'`, [
         raceId,
       ]);
       for (const market of open) await this.snapshot(client, market.market_id, 'AT_START');
     });
-    this.races.delete(raceId);
   }
 
   async onTick(tick: PayloadOf<'raceTick'>): Promise<void> {
@@ -332,64 +339,19 @@ export class MarketManager {
       { root: true, attributes: { 'ars.race_id': tick.raceId, 'ars.tick': tick.tick, 'ars.changes': changes.length } },
       () =>
         tx(this.pool, async (client) => {
-          for (const change of changes) {
-            const { market } = change;
-            const reason =
-              change.to === 'CLOSED'
-                ? market.type === 'LEADER_AT_LAP'
-                  ? 'checkpoint'
-                  : 'lap_cutoff'
-                : change.to === 'SUSPENDED'
-                  ? 'incident'
-                  : 'incident_cleared';
-            marketTransition(market.type, market.status, change.to, reason);
-            if (change.to === 'CLOSED') {
-              await client.query(
-                `UPDATE market.markets SET status = 'CLOSED', closed_at = now(), suspend_reason = NULL WHERE market_id = $1 AND status IN ('OPEN', 'SUSPENDED')`,
-                [market.id],
-              );
-              await this.publishMarket(
-                client,
-                tick.raceId,
-                payload('marketClosed', { marketId: market.id, raceId: tick.raceId, tick: tick.tick }),
-              );
-              market.status = 'CLOSED';
-            } else if (change.to === 'SUSPENDED') {
-              await client.query(
-                `UPDATE market.markets SET status = 'SUSPENDED', suspend_reason = 'INCIDENT' WHERE market_id = $1 AND status = 'OPEN'`,
-                [market.id],
-              );
-              await this.publishMarket(
-                client,
-                tick.raceId,
-                payload('marketSuspended', {
-                  marketId: market.id,
-                  raceId: tick.raceId,
-                  tick: tick.tick,
-                  reason: 'INCIDENT',
-                }),
-              );
-              market.status = 'SUSPENDED';
+          for (const { market, to } of changes) {
+            const ref = { market_id: market.id, type: market.type, price_version: 1 };
+            if (to === 'CLOSED') {
+              const reason = market.type === 'LEADER_AT_LAP' ? 'checkpoint' : 'lap_cutoff';
+              await this.close(client, tick.raceId, ref, market.status, reason, tick.tick);
+            } else if (to === 'SUSPENDED') {
+              await this.suspend(client, tick.raceId, ref, 'INCIDENT', tick.tick);
               market.suspendReason = 'INCIDENT';
             } else {
-              await client.query(
-                `UPDATE market.markets SET status = 'OPEN', suspend_reason = NULL WHERE market_id = $1 AND status = 'SUSPENDED'`,
-                [market.id],
-              );
-              const price = await readPrice(this.runtime.redis, client, market.id);
-              await this.publishMarket(
-                client,
-                tick.raceId,
-                payload('marketResumed', {
-                  marketId: market.id,
-                  raceId: tick.raceId,
-                  tick: tick.tick,
-                  priceVersion: price?.version ?? 1,
-                }),
-              );
-              market.status = 'OPEN';
+              await this.resume(client, tick.raceId, ref, 'incident_cleared', tick.tick);
               market.suspendReason = null;
             }
+            market.status = to;
           }
         }),
     );
@@ -423,7 +385,7 @@ export class MarketManager {
       [market.market_id, JSON.stringify({ winning, order: resultOrder, winningEntrants: winners })],
     );
     marketTransition(market.type, market.status, 'RESULTED', 'result');
-    await this.publishMarket(
+    await publish(
       client,
       raceId,
       payload('marketResulted', { marketId: market.market_id, raceId, winning, order: resultOrder }),
@@ -438,26 +400,24 @@ export class MarketManager {
       [marketId],
     );
     if (before) marketTransition(before.type, before.status, 'VOID', reason.toLowerCase());
-    await this.publishMarket(client, raceId, payload('marketVoided', { marketId, raceId, reason }));
+    await publish(client, raceId, payload('marketVoided', { marketId, raceId, reason }));
   }
 
   async onLapCompleted(lap: PayloadOf<'lapCompleted'>): Promise<void> {
-    await tx(this.pool, async (client) => {
+    await this.inRace(lap.raceId, async (client) => {
       const markets = await many<MarketRow>(
         client,
         `SELECT * FROM market.markets WHERE race_id = $1 AND type = 'LEADER_AT_LAP' AND (params->>'lap')::int = $2 AND status NOT IN ('RESULTED', 'VOID') FOR UPDATE`,
         [lap.raceId, lap.lap],
       );
-      for (const market of markets) {
+      for (const market of markets)
         await this.resultMarket(client, lap.raceId, market, [], new Map([[lap.lap, lap.leaderEntrantId]]));
-      }
     });
-    this.races.delete(lap.raceId);
   }
 
   async onFinished(finished: PayloadOf<'raceFinished'>): Promise<void> {
     const lapLeaders = new Map(finished.lapLeaders.map((leader) => [leader.lap, leader.entrantId]));
-    await tx(this.pool, async (client) => {
+    await this.inRace(finished.raceId, async (client) => {
       const markets = await many<MarketRow>(
         client,
         `SELECT * FROM market.markets WHERE race_id = $1 AND status NOT IN ('RESULTED', 'VOID') FOR UPDATE`,
@@ -467,7 +427,6 @@ export class MarketManager {
         await this.resultMarket(client, finished.raceId, market, finished.order, lapLeaders);
       await this.settleIfDone(client, finished.raceId);
     });
-    this.races.delete(finished.raceId);
   }
 
   async settleIfDone(client: Client, raceId: string): Promise<void> {
@@ -481,7 +440,7 @@ export class MarketManager {
   }
 
   async onCancelled(raceId: string): Promise<void> {
-    await tx(this.pool, async (client) => {
+    await this.inRace(raceId, async (client) => {
       const markets = await many(
         client,
         `SELECT market_id FROM market.markets WHERE race_id = $1 AND status NOT IN ('RESULTED', 'VOID') FOR UPDATE`,
@@ -489,7 +448,6 @@ export class MarketManager {
       );
       for (const market of markets) await this.voidMarket(client, raceId, market.market_id, 'RACE_CANCELLED');
     });
-    this.races.delete(raceId);
   }
 
   async onPrice(update: PayloadOf<'priceUpdated'>): Promise<void> {
@@ -545,106 +503,42 @@ export class MarketManager {
   }
 
   async onCommand(command: PayloadOf<'marketCommand'>): Promise<void> {
-    await tx(this.pool, async (client) => {
-      const market = await one(client, 'SELECT * FROM market.markets WHERE market_id = $1 FOR UPDATE', [
+    await this.inRace(command.raceId, async (client) => {
+      const market = await one<MarketRow>(client, 'SELECT * FROM market.markets WHERE market_id = $1 FOR UPDATE', [
         command.marketId,
       ]);
       if (!market) return;
       if (command.action === 'SUSPEND' && market.status === 'OPEN') {
-        await client.query(
-          `UPDATE market.markets SET status = 'SUSPENDED', suspend_reason = 'MANUAL' WHERE market_id = $1`,
-          [market.market_id],
-        );
-        marketTransition(market.type, 'OPEN', 'SUSPENDED', 'manual');
-        await this.publishMarket(
-          client,
-          market.race_id,
-          payload('marketSuspended', { marketId: market.market_id, raceId: market.race_id, tick: 0, reason: 'MANUAL' }),
-        );
+        await this.suspend(client, market.race_id, market, 'MANUAL');
       } else if (command.action === 'RESUME' && market.status === 'SUSPENDED') {
-        await client.query(`UPDATE market.markets SET status = 'OPEN', suspend_reason = NULL WHERE market_id = $1`, [
-          market.market_id,
-        ]);
-        marketTransition(market.type, 'SUSPENDED', 'OPEN', 'manual');
-        const price = await readPrice(this.runtime.redis, client, market.market_id);
-        await this.publishMarket(
-          client,
-          market.race_id,
-          payload('marketResumed', {
-            marketId: market.market_id,
-            raceId: market.race_id,
-            tick: 0,
-            priceVersion: price?.version ?? market.price_version,
-          }),
-        );
+        await this.resume(client, market.race_id, market, 'manual');
       } else if (command.action === 'VOID' && !['RESULTED', 'VOID'].includes(market.status)) {
         await this.voidMarket(client, market.race_id, market.market_id, command.reason || 'MANUAL');
       }
     });
-    this.races.delete(command.raceId);
   }
 }
 
 export async function start(): Promise<void> {
   const runtime = await bootstrap('market-manager', { outbox: ['market'] });
   const manager = new MarketManager(runtime);
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'market-manager',
-      topics: [Topics.raceLifecycle, Topics.raceTicks, Topics.raceCommands],
-      pool: runtime.pool,
-      concurrency: 6,
-      attempts: 8,
-      handler: async (envelope) => {
-        const event = envelope.payload;
-        if (
-          !payloadIn(event, [
-            'raceScheduled',
-            'raceOpened',
-            'raceLocked',
-            'raceStarted',
-            'raceTick',
-            'lapCompleted',
-            'raceFinished',
-            'raceCancelled',
-            'marketCommand',
-          ])
-        )
-          return;
-        switch (event.$case) {
-          case 'raceScheduled':
-            return manager.createMarkets(event.value);
-          case 'raceOpened':
-            return manager.onOpened(event.value.raceId);
-          case 'raceLocked':
-            return manager.onLocked(event.value.raceId);
-          case 'raceStarted':
-            return manager.onStarted(event.value.raceId);
-          case 'raceTick':
-            return manager.onTick(event.value);
-          case 'lapCompleted':
-            return manager.onLapCompleted(event.value);
-          case 'raceFinished':
-            return manager.onFinished(event.value);
-          case 'raceCancelled':
-            return manager.onCancelled(event.value.raceId);
-          case 'marketCommand':
-            return manager.onCommand(event.value);
-        }
-      },
-    }),
+  await runtime.consume(
+    'market-manager',
+    [Topics.raceLifecycle, Topics.raceTicks, Topics.raceCommands],
+    {
+      raceScheduled: (value) => manager.createMarkets(value),
+      raceOpened: ({ raceId }) => manager.onOpened(raceId),
+      raceLocked: ({ raceId }) => manager.onLocked(raceId),
+      raceStarted: ({ raceId }) => manager.onStarted(raceId),
+      raceTick: (value) => manager.onTick(value),
+      lapCompleted: (value) => manager.onLapCompleted(value),
+      raceFinished: (value) => manager.onFinished(value),
+      raceCancelled: ({ raceId }) => manager.onCancelled(raceId),
+      marketCommand: (value) => manager.onCommand(value),
+    },
+    { attempts: 8 },
   );
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'market-manager-prices',
-      topics: [Topics.marketEvents],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: async (envelope) => {
-        if (envelope.payload?.$case === 'priceUpdated') await manager.onPrice(envelope.payload.value);
-      },
-    }),
-  );
+  await runtime.consume('market-manager-prices', [Topics.marketEvents], {
+    priceUpdated: (value) => manager.onPrice(value),
+  });
 }

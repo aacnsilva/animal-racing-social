@@ -1,4 +1,4 @@
-use crate::rng::{SharedStream, fast_rng};
+use crate::rng::{Stream, fast_rng};
 use crate::sim::{Phase, PreparedRace, Sim};
 
 const PILOT_CHUNKS: u64 = 8;
@@ -141,7 +141,8 @@ impl HiddenModel {
     pub fn build(race: &PreparedRace) -> HiddenModel {
         let entrants = race.entrants.len();
         let pacing_sd = race.noise.pacing_error_sd;
-        let chunks: Vec<Vec<Moments>> = std::thread::scope(|scope| {
+        let mut total: Vec<Moments> = Vec::new();
+        std::thread::scope(|scope| {
             let handles: Vec<_> = (0..PILOT_CHUNKS)
                 .map(|chunk| {
                     scope.spawn(move || {
@@ -149,7 +150,7 @@ impl HiddenModel {
                         rng.set_stream(chunk);
                         let mut moments: Vec<Moments> = Vec::new();
                         for _ in 0..PILOT_RUNS_PER_CHUNK {
-                            let mut streams = SharedStream::new(&mut rng);
+                            let mut streams = Stream::new(&mut rng);
                             let mut sim = Sim::new(race, false);
                             sim.start(&mut streams);
                             while !sim.is_done() {
@@ -178,20 +179,15 @@ impl HiddenModel {
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_default())
-                .collect()
+            for chunk in handles.into_iter().filter_map(|handle| handle.join().ok()) {
+                if total.len() < chunk.len() {
+                    total.resize(chunk.len(), Moments::default());
+                }
+                for (sum, part) in total.iter_mut().zip(&chunk) {
+                    sum.merge(part);
+                }
+            }
         });
-        let mut total: Vec<Moments> = Vec::new();
-        for chunk in &chunks {
-            if total.len() < chunk.len() {
-                total.resize(chunk.len(), Moments::default());
-            }
-            for (sum, part) in total.iter_mut().zip(chunk) {
-                sum.merge(part);
-            }
-        }
         HiddenModel {
             entrants,
             fits: total.iter().map(Moments::fit).collect(),

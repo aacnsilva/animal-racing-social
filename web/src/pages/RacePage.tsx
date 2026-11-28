@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { BetCard } from '../components/BetCard';
-import { ErrorNotice, Loading } from '../components/ui';
+import { ErrorNotice, Loading, Panel } from '../components/ui';
 import { api, ApiError, useSession } from '../lib/api';
 import { onBet, toast } from '../lib/app';
 import { friendlyError } from '../lib/errors';
@@ -151,13 +151,10 @@ export function RacePage({ id }: { id: string }) {
   const winMarket = state.markets.find((m) => m.type === 'FINISH_POSITION' && m.params.position === 1);
   const racesForBets: Record<string, Race> = { ...otherRaces, [race.id]: race };
   const visibleBets = state.myBets.filter((bet) => bet.status !== 'REJECTED');
-  const replayAvailable = finished;
   const fallbackSection: Section = finished ? 'result' : race.status === 'LIVE' ? 'race' : 'markets';
   const activeSection = section ?? fallbackSection;
   const focusId =
-    focus?.raceId === race.id && (race.entrants ?? []).some((e) => e.entrantId === focus.entrantId)
-      ? focus.entrantId
-      : null;
+    focus?.raceId === race.id && entrants.some((e) => e.entrantId === focus.entrantId) ? focus.entrantId : null;
   const chooseFocus = (entrantId: string | null) => setFocus(entrantId ? { raceId: race.id, entrantId } : null);
   const sectionClass = (name: Section) => `race-section${activeSection === name ? '' : ' m-hide'}`;
   const sections: { id: Section; label: string; count?: number }[] = [
@@ -186,7 +183,6 @@ export function RacePage({ id }: { id: string }) {
           displayTick={displayTick}
           feed={state.feed}
           now={now}
-          replayAvailable={replayAvailable}
           replayLoading={replayLoading}
           onWatchReplay={() => void watchReplay()}
           focusId={focusId}
@@ -271,16 +267,17 @@ export function RacePage({ id }: { id: string }) {
           )}
           <div className={sectionClass('bets')}>
             <ComboSlip docked />
-            <section className="card">
-              <div className="card-head">
-                <h2>My bets</h2>
-                {session.status === 'authed' && (
+            <Panel
+              title="My bets"
+              aside={
+                authed && (
                   <Link to="/bets" className="small link">
                     All bets
                   </Link>
-                )}
-              </div>
-              {session.status !== 'authed' ? (
+                )
+              }
+            >
+              {!authed ? (
                 <div className="small muted">Sign in to bet with your season points.</div>
               ) : visibleBets.length === 0 ? (
                 <div className="small muted">No bets on this race yet. Pick a price to get started.</div>
@@ -298,7 +295,7 @@ export function RacePage({ id }: { id: string }) {
                   ))}
                 </div>
               )}
-            </section>
+            </Panel>
           </div>
           <div className={sectionClass('race')}>
             <RaceFeed race={race} feed={state.feed} />

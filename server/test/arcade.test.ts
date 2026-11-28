@@ -8,6 +8,7 @@ import {
   normalizeCode,
   parseSample,
   Room,
+  type ArcadeSpecies,
 } from '../src/domain/arcade.ts';
 import { signJwt } from '../src/lib/crypto.ts';
 import { Hub, type Socket } from '../src/services/arcade/hub.ts';
@@ -27,6 +28,12 @@ function client() {
   };
   const last = (type: string) => sent.findLast((message) => message.t === type);
   return { socket, sent, closed, last };
+}
+
+function roomWith(species: ArcadeSpecies[], code = 'ABCDE'): Room {
+  const room = new Room(code, 'a', 0);
+  species.forEach((kind, index) => room.join('abc'[index], 'ABC'[index], kind));
+  return room;
 }
 
 const ticket = (sub: string, name = `Racer ${sub}`, aud = 'arcade') => signJwt({ sub, name, aud }, 'secret', 60);
@@ -67,9 +74,7 @@ void describe('arcade room', () => {
   });
 
   void it('only lets the host configure and start', () => {
-    const room = new Room('ABCDE', 'a', 0);
-    room.join('a', 'A', 'HORSE');
-    room.join('b', 'B', 'SHARK');
+    const room = roomWith(['HORSE', 'SHARK']);
     assert.equal(room.configure('b', { laps: 2 })?.code, 'FORBIDDEN');
     assert.equal(room.configure('a', { laps: 9 })?.code, 'VALIDATION_FAILED');
     assert.equal(room.configure('a', { trackId: 'moon' })?.code, 'VALIDATION_FAILED');
@@ -93,9 +98,7 @@ void describe('arcade room', () => {
   });
 
   void it('runs a race to results and back to the lobby', () => {
-    const room = new Room('ABCDE', 'a', 0);
-    room.join('a', 'A', 'HORSE');
-    room.join('b', 'B', 'SHARK');
+    const room = roomWith(['HORSE', 'SHARK']);
     room.configure('a', { laps: 1 });
     room.start('a', 0);
     room.ready('a');
@@ -124,8 +127,7 @@ void describe('arcade room', () => {
   });
 
   void it('clamps reported finish times to the server clock', () => {
-    const room = new Room('ABCDE', 'a', 0);
-    room.join('a', 'A', 'HORSE');
+    const room = roomWith(['HORSE']);
     room.configure('a', { laps: 1 });
     room.start('a', 0);
     room.ready('a');
@@ -138,10 +140,7 @@ void describe('arcade room', () => {
   });
 
   void it('waits for slow loaders only up to the limit and never for racers who left', () => {
-    const room = new Room('ABCDE', 'a', 0);
-    room.join('a', 'A', 'HORSE');
-    room.join('b', 'B', 'SHARK');
-    room.join('c', 'C', 'GIRAFFE');
+    const room = roomWith(['HORSE', 'SHARK', 'GIRAFFE']);
     room.start('a', 0);
     room.ready('a');
     assert.equal(room.tick(LOAD_LIMIT_MS - 1), false);
@@ -151,9 +150,7 @@ void describe('arcade room', () => {
     assert.equal(room.phase, 'COUNTDOWN');
     assert.equal(room.startAt, LOAD_LIMIT_MS + COUNTDOWN_MS);
 
-    const quick = new Room('FGHJK', 'a', 0);
-    quick.join('a', 'A', 'HORSE');
-    quick.join('b', 'B', 'SHARK');
+    const quick = roomWith(['HORSE', 'SHARK'], 'FGHJK');
     quick.start('a', 0);
     quick.ready('a');
     quick.leave('b', 500);
@@ -162,9 +159,7 @@ void describe('arcade room', () => {
   });
 
   void it('keeps racers who drop mid-race and passes the host on', () => {
-    const room = new Room('ABCDE', 'a', 0);
-    room.join('a', 'A', 'HORSE');
-    room.join('b', 'B', 'SHARK');
+    const room = roomWith(['HORSE', 'SHARK']);
     room.start('a', 0);
     room.leave('a', 100);
     assert.equal(room.hostId, 'b');

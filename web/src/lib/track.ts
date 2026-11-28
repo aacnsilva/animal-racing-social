@@ -204,12 +204,6 @@ export class TrackPath {
     return out;
   }
 
-  segmentAt(sRaw: number): SegmentRange | undefined {
-    let s = sRaw % this.lapLength;
-    if (s < 0) s += this.lapLength;
-    return this.ranges.find((range) => s >= range.start && s < range.end) ?? this.ranges[this.ranges.length - 1];
-  }
-
   samples(step: number): number[] {
     const out: number[] = [];
     const n = Math.max(8, Math.ceil(this.lapLength / step));
@@ -218,7 +212,7 @@ export class TrackPath {
   }
 }
 
-export const SURFACE_COLORS: Record<
+const SURFACE_COLORS: Record<
   string,
   { track: string; ground: string; infield: string; accent: string; sky: string; fog: string }
 > = {

@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Empty, ErrorNotice, Loading, Pager, RaceStatus } from '../components/ui';
+import { Empty, ErrorNotice, Loading, PagedList, PageHead, RaceStatus, StatTile, Tabs } from '../components/ui';
 import { api, qs } from '../lib/api';
 import { CLASS_LABEL, fmtCountdown, fmtDateTime, fmtTime, SPECIES_ICON, titleCase } from '../lib/format';
 import { useAsync, useNow, usePaged } from '../lib/hooks';
@@ -9,41 +9,29 @@ import type { Page, Race } from '../lib/types';
 function Filters({ species, raceClass }: { species: string; raceClass: string }) {
   return (
     <div className="filters">
-      <fieldset className="tabs" aria-label="Species">
-        {[
+      <Tabs
+        label="Species"
+        options={[
           ['', 'All species'],
           ['HORSE', '🐎 Horses'],
           ['GIRAFFE', '🦒 Giraffes'],
           ['SHARK', '🦈 Sharks'],
           ['OCTOPUS', '🐙 Octopuses'],
-        ].map(([value, label]) => (
-          <button
-            key={value}
-            className={species === value ? 'active' : ''}
-            onClick={() => setQuery({ species: value || null })}
-            data-filter-species={value || 'ALL'}
-          >
-            {label}
-          </button>
-        ))}
-      </fieldset>
-      <fieldset className="tabs" aria-label="Class">
-        {[
+        ]}
+        value={species}
+        onChange={(value) => setQuery({ species: value || null })}
+      />
+      <Tabs
+        label="Class"
+        options={[
           ['', 'All classes'],
           ['SPRINT', 'Sprint'],
           ['STANDARD', 'Standard'],
           ['ENDURANCE', 'Endurance'],
-        ].map(([value, label]) => (
-          <button
-            key={value}
-            className={raceClass === value ? 'active' : ''}
-            onClick={() => setQuery({ class: value || null })}
-            data-filter-class={value || 'ALL'}
-          >
-            {label}
-          </button>
-        ))}
-      </fieldset>
+        ]}
+        value={raceClass}
+        onChange={(value) => setQuery({ class: value || null })}
+      />
     </div>
   );
 }
@@ -136,20 +124,13 @@ function NextRaceHero({ races, now }: { races: Race[]; now: number }) {
         </span>
       </Link>
       <div className="hero-side">
-        <div className="stat-tile">
-          <div className="label">Live now</div>
-          <div className="value">{live.length}</div>
-        </div>
-        <div className="stat-tile">
-          <div className="label">Upcoming today</div>
-          <div className="value">{races.filter((r) => r.status !== 'LIVE').length}</div>
-        </div>
-        <div className="stat-tile">
-          <div className="label">Points only</div>
+        <StatTile label="Live now" value={live.length} />
+        <StatTile label="Upcoming today" value={races.filter((r) => r.status !== 'LIVE').length} />
+        <StatTile label="Points only">
           <div className="small muted" style={{ marginTop: 4 }}>
             Fictional points, seasons and leaderboards. No real money, ever.
           </div>
-        </div>
+        </StatTile>
       </div>
     </div>
   );
@@ -198,19 +179,15 @@ function Results({ species, raceClass }: { species: string; raceClass: string })
   return (
     <>
       <Filters species={species} raceClass={raceClass} />
-      {paged.error ? <ErrorNotice error={paged.error} onRetry={paged.reload} /> : null}
-      {paged.loading && !paged.items.length ? (
-        <Loading label="Loading results…" />
-      ) : items.length === 0 ? (
-        <Empty>No finished races yet.</Empty>
-      ) : (
-        <div className="race-list">
-          {items.map((race) => (
-            <RaceRow key={race.id} race={race} now={now} />
-          ))}
-        </div>
-      )}
-      <Pager hasMore={paged.hasMore} loading={paged.loading} onMore={paged.loadMore} />
+      <PagedList paged={{ ...paged, items }} empty="No finished races yet." loadingLabel="Loading results…">
+        {(races) => (
+          <div className="race-list">
+            {races.map((race) => (
+              <RaceRow key={race.id} race={race} now={now} />
+            ))}
+          </div>
+        )}
+      </PagedList>
     </>
   );
 }
@@ -222,15 +199,11 @@ export function RaceCardPage({ view }: { view: 'upcoming' | 'results' }) {
   const search = query.toString();
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <div className="eyebrow">Race card</div>
-          <h1>{view === 'upcoming' ? 'Today at the track' : 'Results'}</h1>
-          <p>
-            Horses and giraffes on land, sharks and octopuses in the water: six races an hour. Every race is simulated
-            and sealed before the first bet.
-          </p>
-        </div>
+      <PageHead
+        eyebrow="Race card"
+        title={view === 'upcoming' ? 'Today at the track' : 'Results'}
+        text="Horses and giraffes on land, sharks and octopuses in the water: six races an hour. Every race is simulated and sealed before the first bet."
+      >
         <div className="tabs">
           <Link to={`/${search ? `?${search}` : ''}`} className={view === 'upcoming' ? 'active' : ''}>
             Upcoming
@@ -239,7 +212,7 @@ export function RaceCardPage({ view }: { view: 'upcoming' | 'results' }) {
             Results
           </Link>
         </div>
-      </div>
+      </PageHead>
       {view === 'upcoming' && (
         <Link to="/play" className="gp-promo" data-testid="gp-promo" style={{ marginBottom: 14 }}>
           <span className="emoji" aria-hidden>

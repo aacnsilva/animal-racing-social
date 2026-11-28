@@ -112,7 +112,7 @@ export class Router {
   }
 }
 
-export function parseCookies(header: string | undefined): Record<string, string> {
+function parseCookies(header: string | undefined): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!header) return cookies;
   for (const part of header.split(';')) {
@@ -164,28 +164,13 @@ async function readBody(req: IncomingMessage, limit = 1_000_000): Promise<Body> 
   }
 }
 
-export function sendJson(
-  res: ServerResponse,
-  status: number,
-  body: unknown,
-  headers: Record<string, string | string[]> = {},
-): void {
-  if (Buffer.isBuffer(body)) {
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      ...headers,
-    });
-    res.end(body);
-    return;
-  }
-  const payload = body === undefined ? '' : JSON.stringify(body);
+function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}) {
   res.writeHead(status, {
     ...(body === undefined ? {} : { 'content-type': 'application/json; charset=utf-8' }),
     'cache-control': 'no-store',
     ...headers,
   });
-  res.end(payload);
+  res.end(Buffer.isBuffer(body) ? body : body === undefined ? '' : JSON.stringify(body));
 }
 
 const FLOWS: [RegExp, string][] = [
@@ -343,8 +328,18 @@ function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value
   return typeof value === 'string' && allowed.some((entry) => entry === value);
 }
 
+type Bounds = { min?: number; max?: number };
+
+function numeric(value: unknown, field: string, options: Bounds, valid: (n: number) => boolean, message: string) {
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof parsed !== 'number' || !valid(parsed)) invalid(field, message);
+  if (options.min !== undefined && parsed < options.min) invalid(field, `must be ≥ ${options.min}`);
+  if (options.max !== undefined && parsed > options.max) invalid(field, `must be ≤ ${options.max}`);
+  return parsed;
+}
+
 export const v = {
-  str(value: unknown, field: string, options: { min?: number; max?: number } = {}): string {
+  str(value: unknown, field: string, options: Bounds = {}): string {
     if (typeof value !== 'string') invalid(field, 'must be a string');
     const trimmed = value.trim();
     if (trimmed.length < (options.min ?? 1)) invalid(field, `must have at least ${options.min ?? 1} characters`);
@@ -352,19 +347,11 @@ export const v = {
       invalid(field, `must have at most ${options.max} characters`);
     return trimmed;
   },
-  int(value: unknown, field: string, options: { min?: number; max?: number } = {}): number {
-    const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
-    if (typeof parsed !== 'number' || !Number.isSafeInteger(parsed)) invalid(field, 'must be an integer');
-    if (options.min !== undefined && parsed < options.min) invalid(field, `must be ≥ ${options.min}`);
-    if (options.max !== undefined && parsed > options.max) invalid(field, `must be ≤ ${options.max}`);
-    return parsed;
+  int(value: unknown, field: string, options: Bounds = {}): number {
+    return numeric(value, field, options, Number.isSafeInteger, 'must be an integer');
   },
-  num(value: unknown, field: string, options: { min?: number; max?: number } = {}): number {
-    const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
-    if (typeof parsed !== 'number' || !Number.isFinite(parsed)) invalid(field, 'must be a number');
-    if (options.min !== undefined && parsed < options.min) invalid(field, `must be ≥ ${options.min}`);
-    if (options.max !== undefined && parsed > options.max) invalid(field, `must be ≤ ${options.max}`);
-    return parsed;
+  num(value: unknown, field: string, options: Bounds = {}): number {
+    return numeric(value, field, options, Number.isFinite, 'must be a number');
   },
   oneOf<T extends string>(value: unknown, field: string, allowed: readonly T[]): T {
     if (!isOneOf(value, allowed)) invalid(field, `must be one of ${allowed.join(', ')}`);
@@ -386,7 +373,7 @@ export const v = {
     if (!isRecord(value)) invalid(field, 'must be an object');
     return value;
   },
-  arr(value: unknown, field: string, options: { min?: number; max?: number } = {}): unknown[] {
+  arr(value: unknown, field: string, options: Bounds = {}): unknown[] {
     if (!Array.isArray(value)) invalid(field, 'must be an array');
     if (options.min !== undefined && value.length < options.min)
       invalid(field, `must have at least ${options.min} items`);
@@ -399,5 +386,10 @@ export const v = {
 export function pathId(ctx: Ctx, name: string): string {
   const value = ctx.params[name];
   if (!value || !/^\d{1,19}$/.test(value)) throw new ApiError(404, 'NOT_FOUND', `Unknown ${name}`);
+  return value;
+}
+
+export function found<T>(value: T, message: string): NonNullable<T> {
+  if (value === null || value === undefined) throw new ApiError(404, 'NOT_FOUND', message);
   return value;
 }

@@ -32,15 +32,14 @@ pub fn dry_run_durations(
     runs: u32,
 ) -> Result<Vec<f64>, EngineError> {
     let race = PreparedRace::new(params, venue, species, laps, entrants)?;
-    let mut durations = Vec::with_capacity(runs as usize);
-    for run in 0..runs {
-        let label = format!("plan|{}|{}|{}|{}", venue.id, venue.version, laps, run);
-        let seed: [u8; 32] = Sha256::digest(label.as_bytes()).into();
-        let mut rng = fast_rng(seed);
-        let outcome = simulate_from(&race, None, &mut rng)?;
-        durations.push(f64::from(outcome.finish_tick) * f64::from(race.tick_ms()) / 1000.0);
-    }
-    Ok(durations)
+    (0..runs)
+        .map(|run| {
+            let label = format!("plan|{}|{}|{}|{}", venue.id, venue.version, laps, run);
+            let mut rng = fast_rng(Sha256::digest(label.as_bytes()).into());
+            let outcome = simulate_from(&race, None, &mut rng)?;
+            Ok(f64::from(outcome.finish_tick) * f64::from(race.tick_ms) / 1000.0)
+        })
+        .collect()
 }
 
 pub fn median(values: &[f64]) -> f64 {
@@ -75,14 +74,15 @@ pub fn plan_race(
         })?;
     venue.validate()?;
     let runs = params.params.planning.dry_runs.max(1);
-    let mut candidates = Vec::new();
-    for laps in venue.laps_range[0]..=venue.laps_range[1] {
-        let durations = dry_run_durations(params, venue, species, laps, entrants, runs)?;
-        candidates.push(LapEstimate {
-            laps,
-            median_duration_sec: median(&durations),
-        });
-    }
+    let candidates = (venue.laps_range[0]..=venue.laps_range[1])
+        .map(|laps| {
+            let durations = dry_run_durations(params, venue, species, laps, entrants, runs)?;
+            Ok(LapEstimate {
+                laps,
+                median_duration_sec: median(&durations),
+            })
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
     let distance_outside = |value: f64| {
         if value < window.min_sec {
             window.min_sec - value
@@ -95,18 +95,14 @@ pub fn plan_race(
     let best = candidates
         .iter()
         .min_by(|left, right| {
-            let left_key = (
-                distance_outside(left.median_duration_sec),
-                (left.median_duration_sec - window.target_sec).abs(),
-            );
-            let right_key = (
-                distance_outside(right.median_duration_sec),
-                (right.median_duration_sec - window.target_sec).abs(),
-            );
-            left_key
-                .0
-                .total_cmp(&right_key.0)
-                .then(left_key.1.total_cmp(&right_key.1))
+            let (a, b) = (left.median_duration_sec, right.median_duration_sec);
+            distance_outside(a)
+                .total_cmp(&distance_outside(b))
+                .then(
+                    (a - window.target_sec)
+                        .abs()
+                        .total_cmp(&(b - window.target_sec).abs()),
+                )
                 .then(left.laps.cmp(&right.laps))
         })
         .cloned()

@@ -153,10 +153,6 @@ export class ArcadeClient {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(message));
   }
 
-  clearError(): void {
-    this.store.set((state) => (state.error ? { ...state, error: null } : state));
-  }
-
   close(): void {
     this.wanted = false;
     this.generation += 1;

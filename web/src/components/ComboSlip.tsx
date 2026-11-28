@@ -1,48 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, useSession } from '../lib/api';
+import { betOutcome, blockedOutcome, outcomeTone, type Outcome } from '../lib/bets';
 import { onBet, refreshWallet, walletStore, watchBet } from '../lib/app';
 import { clearCombo, comboStore, patchCombo, removeComboLeg, selectionKey } from '../lib/combo';
 import { uuid } from '../lib/crypto';
-import { friendlyCode, friendlyError } from '../lib/errors';
-import { fmtPoints, fmtPrice, marketLabel, pickOption, PRICE_POLICIES } from '../lib/format';
+import { errorCode, friendlyError } from '../lib/errors';
+import { fmtPoints, fmtPrice, marketLabel } from '../lib/format';
 import { useStore } from '../lib/hooks';
 import { Link } from '../lib/router';
 import type { Bet } from '../lib/types';
+import { Field, Notice, PolicySelect } from './ui';
 
-type Placement = {
-  kind: 'placing' | 'pending' | 'accepted' | 'rejected' | 'error';
-  bet?: Bet;
-  code?: string;
-  message: string;
-};
 type Quote = { combinedPrice: number; legs: { marketId: string; price: number; priceVersion: number }[] };
-
-function placementFromBet(bet: Bet): Placement {
-  if (bet.status === 'PENDING') return { kind: 'pending', bet, message: 'Combo PENDING · waiting for confirmation…' };
-  if (bet.status === 'REJECTED')
-    return {
-      kind: 'rejected',
-      bet,
-      code: bet.rejectReason ?? undefined,
-      message: `Combo REJECTED · ${friendlyCode(bet.rejectReason)}`,
-    };
-  const price = bet.lockedPrice ?? bet.legs.reduce((p, leg) => p * (leg.lockedPrice ?? leg.acceptedPrice), 1);
-  if (bet.status === 'WON') return { kind: 'accepted', bet, message: `Combo WON · paid ${fmtPoints(bet.payout)} pts` };
-  if (bet.status === 'LOST')
-    return { kind: 'rejected', bet, message: `Combo LOST · ${fmtPoints(bet.stake)} pts at ${fmtPrice(price)}` };
-  if (bet.status === 'VOID') return { kind: 'accepted', bet, message: 'Combo VOID · stake refunded' };
-  if (bet.status === 'CASHED_OUT')
-    return {
-      kind: 'accepted',
-      bet,
-      message: `Combo CASHED_OUT · ${fmtPoints(bet.cashOutAmount ?? bet.payout)} pts returned`,
-    };
-  return {
-    kind: 'accepted',
-    bet,
-    message: `Combo ${bet.status} · ${fmtPoints(bet.stake)} pts at ${fmtPrice(price)} · returns ${fmtPoints(Math.floor(bet.stake * price))} pts`,
-  };
-}
 
 export function ComboSlip({ docked = false }: { docked?: boolean }) {
   const combo = useStore(comboStore);
@@ -50,10 +19,10 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
   const wallet = useStore(walletStore);
   const [quote, setQuote] = useState<Quote | null>(null);
   const [quoteError, setQuoteError] = useState<unknown>(null);
-  const [placement, setPlacement] = useState<Placement | null>(null);
+  const [placement, setPlacement] = useState<Outcome | null>(null);
   const keyRef = useRef<string | null>(null);
   const stopWatch = useRef<(() => void) | null>(null);
-  const placedId = placement?.bet?.id;
+  const placedId = placement?.betId;
 
   const signature = combo.legs.map((leg) => `${leg.marketId}:${selectionKey(leg.selection)}`).join('|');
 
@@ -115,7 +84,7 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
     () =>
       onBet((bet) => {
         if (bet.id !== placedId) return;
-        const next = placementFromBet(bet);
+        const next = betOutcome(bet, 'Combo', 'accepted');
         setPlacement(next);
         if (next.kind === 'accepted') {
           refreshWallet();
@@ -136,14 +105,8 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
   const stakeValid = Number.isInteger(stake) && stake >= 1;
 
   const place = async () => {
-    if (session.status !== 'authed') {
-      setPlacement({ kind: 'error', code: 'SIGN_IN_REQUIRED', message: friendlyCode('SIGN_IN_REQUIRED') });
-      return;
-    }
-    if (!stakeValid) {
-      setPlacement({ kind: 'error', code: 'STAKE_OUT_OF_RANGE', message: friendlyCode('STAKE_OUT_OF_RANGE') });
-      return;
-    }
+    const blocked = blockedOutcome(session.status === 'authed', stakeValid);
+    if (blocked) return setPlacement(blocked);
     const key = keyRef.current ?? uuid();
     keyRef.current = key;
     setPlacement({ kind: 'placing', message: 'Placing combo…' });
@@ -163,7 +126,7 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
         },
       });
       keyRef.current = null;
-      const next = placementFromBet(bet);
+      const next = betOutcome(bet, 'Combo', 'accepted');
       setPlacement(next);
       if (next.kind === 'accepted') {
         refreshWallet();
@@ -174,7 +137,7 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
         stopWatch.current = watchBet(bet.id, (b) => b.status !== 'PENDING');
       }
     } catch (error) {
-      const code = error instanceof ApiError ? error.code : 'UNKNOWN';
+      const code = errorCode(error);
       if (code !== 'NETWORK_ERROR') keyRef.current = null;
       setPlacement({ kind: 'error', code, message: friendlyError(error) });
     }
@@ -258,8 +221,7 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
             <b>{fmtPrice(combined)}</b>
           </div>
           <div className="stake-row">
-            <label className="field">
-              <span>Stake</span>
+            <Field label="Stake">
               <input
                 className="input num"
                 data-testid="combo-stake"
@@ -268,19 +230,10 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
                 value={combo.stake}
                 onChange={(e) => patchCombo({ stake: e.target.value.replace(/[^0-9]/g, '') })}
               />
-            </label>
-            <label className="field">
-              <span>Price changes</span>
-              <select
-                className="select"
-                value={combo.policy}
-                onChange={(e) => patchCombo({ policy: pickOption(PRICE_POLICIES, e.target.value, 'NONE') })}
-              >
-                <option value="NONE">Small changes only</option>
-                <option value="BETTER">Better or small drops</option>
-                <option value="ANY">Any price</option>
-              </select>
-            </label>
+            </Field>
+            <Field label="Price changes">
+              <PolicySelect value={combo.policy} onChange={(policy) => patchCombo({ policy })} />
+            </Field>
           </div>
           <div className="returns">
             <span>
@@ -300,18 +253,14 @@ export function ComboSlip({ docked = false }: { docked?: boolean }) {
         </>
       )}
       {message && (
-        <div
-          className={`notice ${message.kind === 'accepted' ? 'success' : message.kind === 'error' || message.kind === 'rejected' ? 'error' : 'info'}`}
-          data-testid="combo-message"
-        >
+        <Notice tone={outcomeTone(message.kind)} code={message.code} testId="combo-message">
           {message.message}
-          {message.code && <span className="code">{message.code}</span>}
           {placement && placement.kind !== 'placing' && placement.kind !== 'pending' && (
             <button className="btn ghost small" style={{ marginLeft: 6 }} onClick={() => setPlacement(null)}>
               Dismiss
             </button>
           )}
-        </div>
+        </Notice>
       )}
     </div>
   );

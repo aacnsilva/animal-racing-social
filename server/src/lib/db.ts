@@ -70,10 +70,10 @@ export function createPool(url = env('DATABASE_URL'), max = envInt('DB_POOL_MAX'
   return pool;
 }
 
-export async function tx<T>(pool: PgPool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function tx<T>(pool: PgPool, fn: (client: PoolClient) => Promise<T>, begin = 'BEGIN'): Promise<T> {
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
+    await client.query(begin);
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
@@ -86,13 +86,11 @@ export async function tx<T>(pool: PgPool, fn: (client: PoolClient) => Promise<T>
 }
 
 export async function one<T = Row>(db: Queryable, sql: string, params: unknown[] = []): Promise<T | undefined> {
-  const rows = await many<T>(db, sql, params);
-  return rows[0];
+  return (await many<T>(db, sql, params))[0];
 }
 
 export async function many<T = Row>(db: Queryable, sql: string, params: unknown[] = []): Promise<T[]> {
-  const result = await db.query(sql, params);
-  const rows: T[] = result.rows;
+  const rows: T[] = (await db.query(sql, params)).rows;
   return rows;
 }
 

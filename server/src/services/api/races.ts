@@ -1,13 +1,13 @@
 import { zstdDecompressSync } from 'node:zlib';
-import { decodeCursor, page, pageLimit } from '../../lib/cursor.ts';
+import { page } from '../../lib/cursor.ts';
 import { many, one } from '../../lib/db.ts';
-import { ApiError, pathId, Reply, v, type Router } from '../../lib/http.ts';
+import { ApiError, found, pathId, Reply, v, type Router } from '../../lib/http.ts';
 import { entrantKey } from '../../lib/ids.ts';
 import { callRaw, raceEngine } from '../../lib/internal.ts';
 import { HOUR_MS, iso } from '../../lib/time.ts';
 import { marketsForRace } from '../../read/markets.ts';
 import { liveState, loadRace, RACE_SELECT, raceJson } from '../../read/races.ts';
-import type { Deps } from './context.ts';
+import { paging, type Deps } from './context.ts';
 
 const UPCOMING = ['SCHEDULED', 'OPEN', 'LOCKED', 'LIVE'];
 const STATUSES = ['SCHEDULED', 'OPEN', 'LOCKED', 'LIVE', 'FINISHED', 'SETTLED', 'CANCELLED'] as const;
@@ -20,8 +20,7 @@ function remember(raceId: string, script: Buffer): Buffer {
 }
 
 async function finishedRace(deps: Deps, raceId: string) {
-  const race = await one(deps.pool, 'SELECT * FROM racing.races WHERE race_id = $1', [raceId]);
-  if (!race) throw new ApiError(404, 'NOT_FOUND', 'Unknown race');
+  const race = found(await one(deps.pool, 'SELECT * FROM racing.races WHERE race_id = $1', [raceId]), 'Unknown race');
   if (!['FINISHED', 'SETTLED'].includes(race.status))
     throw new ApiError(409, 'RACE_NOT_FINISHED', 'The script is sealed until the race finishes');
   return race;
@@ -80,8 +79,7 @@ export function raceRoutes(router: Router, deps: Deps): void {
   router.get('/v1/schedule', async (ctx) => {
     const from = ctx.query.get('from') ? v.date(ctx.query.get('from'), 'from') : new Date(Date.now() - 15 * 60_000);
     const to = ctx.query.get('to') ? v.date(ctx.query.get('to'), 'to') : new Date(Date.now() + 24 * HOUR_MS);
-    const limit = pageLimit(ctx.query, 100);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+    const { limit, cursor } = paging(ctx, 100);
     const rows = await many(
       deps.pool,
       `${RACE_SELECT}
@@ -89,16 +87,7 @@ export function raceRoutes(router: Router, deps: Deps): void {
          AND ($4::text IS NULL OR r.species = $4) AND ($5::text IS NULL OR r.race_class = $5)
          AND ($6::timestamptz IS NULL OR (r.start_at, r.race_id) > ($6, $7::bigint))
        ORDER BY r.start_at, r.race_id LIMIT $8`,
-      [
-        UPCOMING,
-        from,
-        to,
-        ctx.query.get('species'),
-        ctx.query.get('class'),
-        cursor?.[0] ?? null,
-        cursor?.[1] ?? '0',
-        limit + 1,
-      ],
+      [UPCOMING, from, to, ctx.query.get('species'), ctx.query.get('class'), ...cursor, limit + 1],
     );
     const live = new Map(
       await Promise.all(
@@ -115,8 +104,7 @@ export function raceRoutes(router: Router, deps: Deps): void {
   });
 
   router.get('/v1/races', async (ctx) => {
-    const limit = pageLimit(ctx.query);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+    const { limit, cursor } = paging(ctx);
     const rows = await many(
       deps.pool,
       `${RACE_SELECT}
@@ -133,8 +121,7 @@ export function raceRoutes(router: Router, deps: Deps): void {
         ctx.query.get('species'),
         ctx.query.get('venueId'),
         ctx.query.get('animalId'),
-        cursor?.[0] ?? null,
-        cursor?.[1] ?? '0',
+        ...cursor,
         limit + 1,
       ],
     );
@@ -146,9 +133,7 @@ export function raceRoutes(router: Router, deps: Deps): void {
   });
 
   router.get('/v1/races/:raceId', async (ctx) => {
-    const race = await loadRace(deps.pool, deps.redis, pathId(ctx, 'raceId'));
-    if (!race) throw new ApiError(404, 'NOT_FOUND', 'Unknown race');
-    return race;
+    return found(await loadRace(deps.pool, deps.redis, pathId(ctx, 'raceId')), 'Unknown race');
   });
 
   router.get('/v1/races/:raceId/markets', async (ctx) => {

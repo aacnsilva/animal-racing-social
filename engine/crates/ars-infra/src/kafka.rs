@@ -1,16 +1,19 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ars_proto::Envelope;
+use ars_proto::envelope::Payload;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
+use prost::Message as _;
 use rdkafka::ClientConfig;
 use rdkafka::Message;
-use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::message::{Header, Headers, OwnedHeaders};
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::message::{BorrowedMessage, Header, Headers, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use tracing::field::{Empty, display};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::telemetry::metrics::record_processed;
 use crate::{Context, Res};
 
 pub const RACE_LIFECYCLE: &str = "race.lifecycle";
@@ -22,12 +25,14 @@ pub fn traced(event_type: &str) -> bool {
     !matches!(event_type, "RaceTick" | "PriceUpdated" | "LapCompleted")
 }
 
-struct HeaderWriter(Vec<(String, String)>);
+struct HeaderWriter(Option<OwnedHeaders>);
 
 impl Injector for HeaderWriter {
     fn set(&mut self, key: &str, value: String) {
         if !value.is_empty() {
-            self.0.push((key.to_string(), value));
+            let headers = self.0.take().unwrap_or_default();
+            let value = Some(value.as_str());
+            self.0 = Some(headers.insert(Header { key, value }));
         }
     }
 }
@@ -49,20 +54,9 @@ impl<H: Headers> Extractor for HeaderReader<'_, H> {
 }
 
 pub fn inject_headers(context: &opentelemetry::Context) -> Option<OwnedHeaders> {
-    let mut writer = HeaderWriter(Vec::new());
+    let mut writer = HeaderWriter(None);
     TraceContextPropagator::new().inject_context(context, &mut writer);
-    if writer.0.is_empty() {
-        return None;
-    }
-    Some(writer.0.iter().fold(
-        OwnedHeaders::new_with_capacity(writer.0.len()),
-        |headers, (key, value)| {
-            headers.insert(Header {
-                key,
-                value: Some(value.as_str()),
-            })
-        },
-    ))
+    writer.0
 }
 
 pub fn extract_context<H: Headers>(headers: Option<&H>) -> opentelemetry::Context {
@@ -97,10 +91,6 @@ pub fn process_span<M: Message>(group: &str, message: &M, envelope: &Envelope) -
     span
 }
 
-pub fn record_processed(group: &str, topic: &str, event_type: &str, ok: bool, elapsed: Duration) {
-    crate::telemetry::metrics::record_processed(group, topic, event_type, ok, elapsed);
-}
-
 #[derive(Clone)]
 pub struct Producer {
     inner: FutureProducer,
@@ -127,9 +117,10 @@ impl Producer {
         Ok(Producer { inner })
     }
 
-    pub async fn publish(&self, topic: &str, key: &str, envelope: &Envelope) -> Res<()> {
-        let bytes = crate::envelope::encode(envelope);
-        let event_type = crate::envelope::event_type(envelope);
+    pub async fn publish_payload(&self, topic: &str, key: &str, payload: Payload) -> Res<()> {
+        let envelope = crate::envelope::build(payload);
+        let bytes = envelope.encode_to_vec();
+        let event_type = crate::envelope::event_type(&envelope);
         if !traced(event_type) {
             return self.send(topic, key, &bytes, None, event_type).await;
         }
@@ -177,16 +168,6 @@ impl Producer {
             }
         }
     }
-
-    pub async fn publish_payload(
-        &self,
-        topic: &str,
-        key: &str,
-        payload: ars_proto::envelope::Payload,
-    ) -> Res<()> {
-        let envelope = crate::envelope::build(payload);
-        self.publish(topic, key, &envelope).await
-    }
 }
 
 pub fn consumer(
@@ -207,6 +188,48 @@ pub fn consumer(
         .context("create kafka consumer")?;
     consumer.subscribe(topics).context("subscribe")?;
     Ok(consumer)
+}
+
+pub async fn consume(
+    brokers: &str,
+    group: &str,
+    topics: &[&str],
+    offset_reset: &str,
+    commit: bool,
+    mut handle: impl AsyncFnMut(&BorrowedMessage<'_>, Envelope) -> bool,
+) -> Res<()> {
+    let consumer = consumer(brokers, group, topics, offset_reset)?;
+    tracing::info!("consuming {} as group {group}", topics.join(", "));
+    loop {
+        let message = match consumer.recv().await {
+            Ok(message) => message,
+            Err(err) => {
+                tracing::warn!("kafka receive error: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let started = Instant::now();
+        let (event_type, ok) = match message.payload().map(crate::envelope::decode) {
+            None => ("unknown", false),
+            Some(Err(err)) => {
+                tracing::warn!("skipping undecodable message on {}: {err}", message.topic());
+                ("unknown", false)
+            }
+            Some(Ok(envelope)) => (
+                crate::envelope::event_type(&envelope),
+                handle(&message, envelope).await,
+            ),
+        };
+        let elapsed = started.elapsed();
+        record_processed(group, message.topic(), event_type, ok, elapsed);
+        if let Err(err) = consumer.store_offset_from_message(&message) {
+            tracing::warn!("store offset failed: {err}");
+        }
+        if commit {
+            let _ = consumer.commit_consumer_state(CommitMode::Async);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import type { ServerResponse } from 'node:http';
-import { envInt } from '../../lib/config.ts';
+import type { Envelope } from '../../gen/ars/v1/events.ts';
 import { sha256 } from '../../lib/crypto.ts';
 import { many, one, type Pool } from '../../lib/db.ts';
-import { ApiError, pathId, Router, serve } from '../../lib/http.ts';
-import { payloadIn, runConsumer, Topics, type Payload } from '../../lib/kafka.ts';
+import { found, pathId, Router } from '../../lib/http.ts';
+import { runConsumer, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { errorFields, log } from '../../lib/log.ts';
 import type { Redis } from '../../lib/redis.ts';
 import { instruments } from '../../lib/instruments.ts';
-import { bootstrap } from '../../lib/runtime.ts';
+import { bootstrap, dispatch, type Handlers } from '../../lib/runtime.ts';
 import { gauge } from '../../lib/telemetry.ts';
 import { betsOnRace, loadBet } from '../../read/bets.ts';
 import { issueQuote, loadLegs } from '../../read/cashout.ts';
@@ -18,39 +18,15 @@ import { liveState, loadRace } from '../../read/races.ts';
 
 type Connection = { id: string; raceId: string; userId: string | null; res: ServerResponse; lastCashout: number };
 
-const LIFECYCLE_STATUS: Record<string, string> = {
-  raceOpened: 'OPEN',
-  raceLocked: 'LOCKED',
-  raceStarted: 'LIVE',
-  raceFinished: 'FINISHED',
-  raceSettled: 'SETTLED',
-  raceCancelled: 'CANCELLED',
-};
+function addTo<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+  map.set(key, (map.get(key) ?? new Set()).add(value));
+}
 
-const GATEWAY_EVENTS = [
-  'raceOpened',
-  'raceLocked',
-  'raceStarted',
-  'raceSettled',
-  'raceFinished',
-  'raceCancelled',
-  'raceTick',
-  'lapCompleted',
-  'marketOpened',
-  'priceUpdated',
-  'marketSuspended',
-  'marketResumed',
-  'marketClosed',
-  'marketResulted',
-  'marketVoided',
-  'betAccepted',
-  'betRejected',
-  'betSettled',
-  'betCashedOut',
-  'cashOutRejected',
-  'legSettled',
-  'notificationCreated',
-] as const;
+function removeFrom<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+  const set = map.get(key);
+  set?.delete(value);
+  if (set?.size === 0) map.delete(key);
+}
 
 export class Gateway {
   pool: Pool;
@@ -61,6 +37,10 @@ export class Gateway {
   constructor(pool: Pool, redis: Redis) {
     this.pool = pool;
     this.redis = redis;
+  }
+
+  all(): Connection[] {
+    return [...this.byRace.values()].flatMap((connections) => Array.from(connections));
   }
 
   send(connection: Connection, event: string, data: unknown): void {
@@ -77,23 +57,13 @@ export class Gateway {
   }
 
   add(connection: Connection): void {
-    const race = this.byRace.get(connection.raceId) ?? new Set();
-    race.add(connection);
-    this.byRace.set(connection.raceId, race);
-    if (connection.userId) {
-      const user = this.byUser.get(connection.userId) ?? new Set();
-      user.add(connection);
-      this.byUser.set(connection.userId, user);
-    }
+    addTo(this.byRace, connection.raceId, connection);
+    if (connection.userId) addTo(this.byUser, connection.userId, connection);
   }
 
   remove(connection: Connection): void {
-    this.byRace.get(connection.raceId)?.delete(connection);
-    if (this.byRace.get(connection.raceId)?.size === 0) this.byRace.delete(connection.raceId);
-    if (connection.userId) {
-      this.byUser.get(connection.userId)?.delete(connection);
-      if (this.byUser.get(connection.userId)?.size === 0) this.byUser.delete(connection.userId);
-    }
+    removeFrom(this.byRace, connection.raceId, connection);
+    if (connection.userId) removeFrom(this.byUser, connection.userId, connection);
   }
 
   async userFromCookie(token: string | undefined): Promise<string | null> {
@@ -158,128 +128,73 @@ export class Gateway {
     }
   }
 
-  lifecycle(raceId: string, kind: string, at: string, extra: Record<string, unknown>): void {
-    if (!this.watching(raceId)) return;
-    this.broadcast(raceId, 'race.lifecycle', { status: LIFECYCLE_STATUS[kind], at, ...extra });
+  relay<T extends { raceId: string }>(event: string, pick: (value: T, envelope: Envelope) => unknown) {
+    return async (value: T, envelope: Envelope) => {
+      if (this.watching(value.raceId)) this.broadcast(value.raceId, event, await pick(value, envelope));
+    };
   }
 
-  async onEvent(envelope: { occurredAt: string; payload?: Payload | undefined }): Promise<void> {
-    const event = envelope.payload;
-    if (!payloadIn(event, GATEWAY_EVENTS)) return;
-    switch (event.$case) {
-      case 'raceOpened':
-      case 'raceLocked':
-      case 'raceStarted':
-      case 'raceSettled':
-        this.lifecycle(event.value.raceId, event.$case, envelope.occurredAt, {});
-        return;
-      case 'raceFinished':
-        this.lifecycle(event.value.raceId, event.$case, envelope.occurredAt, { order: event.value.order });
-        return;
-      case 'raceCancelled':
-        this.lifecycle(event.value.raceId, event.$case, envelope.occurredAt, { reason: event.value.reason });
-        return;
-      case 'raceTick':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'race.tick', {
-            tick: event.value.tick,
-            lap: event.value.lap,
-            entrants: event.value.entrants,
-            events: event.value.events,
-          });
-        return;
-      case 'lapCompleted':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'race.lap', {
-            lap: event.value.lap,
-            leaderEntrantId: event.value.leaderEntrantId,
-            standings: event.value.standings,
-          });
-        return;
-      case 'marketOpened':
-        if (this.watching(event.value.raceId))
-          this.broadcast(
-            event.value.raceId,
-            'market.opened',
-            await loadMarket(this.pool, this.redis, event.value.marketId),
-          );
-        return;
-      case 'priceUpdated':
-        if (!this.watching(event.value.raceId)) return;
-        this.broadcast(event.value.raceId, 'market.price', {
-          marketId: event.value.marketId,
-          priceVersion: event.value.priceVersion,
-          tick: event.value.tick,
-          selections: event.value.selections,
-        });
-        await this.pushCashouts(event.value.raceId);
-        return;
-      case 'marketSuspended':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'market.suspended', {
-            marketId: event.value.marketId,
-            tick: event.value.tick,
-            reason: event.value.reason,
-          });
-        return;
-      case 'marketResumed':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'market.resumed', {
-            marketId: event.value.marketId,
-            tick: event.value.tick,
-            priceVersion: event.value.priceVersion,
-          });
-        return;
-      case 'marketClosed':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'market.closed', {
-            marketId: event.value.marketId,
-            tick: event.value.tick,
-          });
-        return;
-      case 'marketResulted':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'market.resulted', {
-            marketId: event.value.marketId,
-            winning: event.value.winning,
-            order: event.value.order,
-          });
-        return;
-      case 'marketVoided':
-        if (this.watching(event.value.raceId))
-          this.broadcast(event.value.raceId, 'market.voided', {
-            marketId: event.value.marketId,
-            reason: event.value.reason,
-          });
-        return;
-      case 'betAccepted':
-      case 'betRejected':
-      case 'betSettled':
-      case 'betCashedOut':
-      case 'cashOutRejected':
-      case 'legSettled':
-        await this.pushBet(event.value.userId, event.value.betId);
-        return;
-      case 'notificationCreated': {
-        const connections = this.byUser.get(event.value.userId);
-        if (!connections?.size) return;
-        const unread = await one(
-          this.pool,
-          'SELECT count(*)::int AS n FROM notification.notifications WHERE user_id = $1 AND read_at IS NULL',
-          [event.value.userId],
-        ).catch(() => null);
-        const notification = {
-          id: event.value.notificationId,
-          type: event.value.type,
-          payload: JSON.parse(event.value.payloadJson || '{}'),
-          createdAt: event.value.createdAt,
-          readAt: null,
-        };
-        for (const connection of connections)
-          this.send(connection, 'notification', { notification, unreadCount: unread?.n ?? null });
-        return;
-      }
-    }
+  status<T extends { raceId: string }>(status: string, extra: (value: T) => object = () => ({})) {
+    return this.relay<T>('race.lifecycle', (value, envelope) => ({ status, at: envelope.occurredAt, ...extra(value) }));
+  }
+
+  async notify(value: PayloadOf<'notificationCreated'>): Promise<void> {
+    const connections = this.byUser.get(value.userId);
+    if (!connections?.size) return;
+    const unread = await one(
+      this.pool,
+      'SELECT count(*)::int AS n FROM notification.notifications WHERE user_id = $1 AND read_at IS NULL',
+      [value.userId],
+    ).catch(() => null);
+    const notification = {
+      id: value.notificationId,
+      type: value.type,
+      payload: JSON.parse(value.payloadJson || '{}'),
+      createdAt: value.createdAt,
+      readAt: null,
+    };
+    for (const connection of connections)
+      this.send(connection, 'notification', { notification, unreadCount: unread?.n ?? null });
+  }
+
+  handlers(): Handlers {
+    const bet = ({ userId, betId }: { userId: string; betId: string }) => this.pushBet(userId, betId);
+    return {
+      raceOpened: this.status('OPEN'),
+      raceLocked: this.status('LOCKED'),
+      raceStarted: this.status('LIVE'),
+      raceSettled: this.status('SETTLED'),
+      raceFinished: this.status<PayloadOf<'raceFinished'>>('FINISHED', ({ order }) => ({ order })),
+      raceCancelled: this.status<PayloadOf<'raceCancelled'>>('CANCELLED', ({ reason }) => ({ reason })),
+      raceTick: this.relay('race.tick', ({ tick, lap, entrants, events }) => ({ tick, lap, entrants, events })),
+      lapCompleted: this.relay('race.lap', ({ lap, leaderEntrantId, standings }) => ({
+        lap,
+        leaderEntrantId,
+        standings,
+      })),
+      marketOpened: this.relay('market.opened', ({ marketId }) => loadMarket(this.pool, this.redis, marketId)),
+      priceUpdated: async ({ raceId, marketId, priceVersion, tick, selections }) => {
+        if (!this.watching(raceId)) return;
+        this.broadcast(raceId, 'market.price', { marketId, priceVersion, tick, selections });
+        await this.pushCashouts(raceId);
+      },
+      marketSuspended: this.relay('market.suspended', ({ marketId, tick, reason }) => ({ marketId, tick, reason })),
+      marketResumed: this.relay('market.resumed', ({ marketId, tick, priceVersion }) => ({
+        marketId,
+        tick,
+        priceVersion,
+      })),
+      marketClosed: this.relay('market.closed', ({ marketId, tick }) => ({ marketId, tick })),
+      marketResulted: this.relay('market.resulted', ({ marketId, winning, order }) => ({ marketId, winning, order })),
+      marketVoided: this.relay('market.voided', ({ marketId, reason }) => ({ marketId, reason })),
+      betAccepted: bet,
+      betRejected: bet,
+      betSettled: bet,
+      betCashedOut: bet,
+      cashOutRejected: bet,
+      legSettled: bet,
+      notificationCreated: (value) => this.notify(value),
+    };
   }
 }
 
@@ -287,28 +202,19 @@ export async function start(): Promise<void> {
   const runtime = await bootstrap('sse', { health: false });
   const gateway = new Gateway(runtime.pool, runtime.redis);
   gauge('ars.sse.connections', 'Open race streams', '', async () => {
-    let users = 0;
-    let anonymous = 0;
-    for (const connections of gateway.byRace.values())
-      for (const connection of connections) {
-        if (connection.userId) users++;
-        else anonymous++;
-      }
+    const connections = gateway.all();
+    const users = connections.filter((connection) => connection.userId).length;
     return [
       { value: users, attributes: { auth: 'user' } },
-      { value: anonymous, attributes: { auth: 'anonymous' } },
+      { value: connections.length - users, attributes: { auth: 'anonymous' } },
     ];
   });
   const router = new Router()
-    .get('/healthz', async () => ({
-      ok: true,
-      connections: [...gateway.byRace.values()].reduce((n, set) => n + set.size, 0),
-    }))
+    .get('/healthz', async () => ({ ok: true, connections: gateway.all().length }))
     .get('/v1/races/:raceId/stream', async (ctx) => {
       const raceId = pathId(ctx, 'raceId');
       const userId = await gateway.userFromCookie(ctx.cookies.ars_refresh);
-      const snapshot = await gateway.snapshot(raceId, userId);
-      if (!snapshot) throw new ApiError(404, 'NOT_FOUND', 'Unknown race');
+      const snapshot = found(await gateway.snapshot(raceId, userId), 'Unknown race');
       ctx.res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -322,18 +228,17 @@ export async function start(): Promise<void> {
       ctx.req.on('close', () => gateway.remove(connection));
       return undefined;
     });
-  const server = serve(router, envInt('PORT', 3001));
+  const server = runtime.serve(router, 3001);
   server.requestTimeout = 0;
   server.headersTimeout = 0;
   const ping = setInterval(() => {
-    for (const connections of gateway.byRace.values())
-      for (const connection of connections) gateway.send(connection, 'ping', {});
+    for (const connection of gateway.all()) gateway.send(connection, 'ping', {});
   }, 15_000);
   runtime.onStop(() => {
     clearInterval(ping);
-    for (const connections of gateway.byRace.values()) for (const connection of connections) connection.res.end();
-    server.close();
+    for (const connection of gateway.all()) connection.res.end();
   });
+  const handle = dispatch(gateway.handlers());
   runtime.consumers.push(
     await runConsumer({
       kafka: runtime.kafka,
@@ -349,9 +254,9 @@ export async function start(): Promise<void> {
       concurrency: 6,
       attempts: 1,
       traced: false,
-      handler: async (envelope) => {
+      handler: async (envelope, meta) => {
         try {
-          await gateway.onEvent(envelope);
+          await handle(envelope, meta);
         } catch (error) {
           log.warn('sse fan-out failed', { type: envelope.type, ...errorFields(error) });
         }

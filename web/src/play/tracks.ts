@@ -12,7 +12,6 @@ export type Card = { top: string; mid: string; bottom: string; accent: string };
 export type TrackDef = {
   id: TrackId;
   name: string;
-  tagline: string;
   habitat: Habitat;
   grade: string;
   scale: number;
@@ -23,7 +22,7 @@ export type TrackDef = {
   card: Card;
 };
 
-export const LANES = 12;
+const LANES = 12;
 export const ROAD_HALF = (LANES * LANE_WIDTH) / 2;
 export const WALL_AT = ROAD_HALF + 0.6;
 const SPACING = 1.5;
@@ -32,7 +31,6 @@ export const TRACKS: TrackDef[] = [
   {
     id: 'meadow',
     name: 'Clover Meadow',
-    tagline: 'Wide, flowing and forgiving. A perfect first gallop.',
     habitat: 'TERRAIN',
     grade: 'Easy',
     scale: 0.9,
@@ -75,7 +73,6 @@ export const TRACKS: TrackDef[] = [
   {
     id: 'dunes',
     name: 'Scorpion Dunes',
-    tagline: 'Hairpins at sunset. Brake late, boost early.',
     habitat: 'TERRAIN',
     grade: 'Technical',
     scale: 0.8,
@@ -133,7 +130,6 @@ export const TRACKS: TrackDef[] = [
   {
     id: 'reef',
     name: 'Coral Deep',
-    tagline: 'A sea-floor run beneath the waves. Bubbles provided.',
     habitat: 'AQUATIC',
     grade: 'Flowing',
     scale: 0.76,
@@ -185,7 +181,6 @@ export const TRACKS: TrackDef[] = [
   {
     id: 'aurora',
     name: 'Frostbite Ridge',
-    tagline: 'Hard ice under a low winter sun. Flat out and fearless.',
     habitat: 'TERRAIN',
     grade: 'Fast',
     scale: 0.76,
@@ -421,17 +416,6 @@ export class Track {
 
   curvatureAt(s: number): number {
     return this.k[this.wrap(Math.round(s / this.spacing))];
-  }
-
-  distance(x: number, z: number): number {
-    let best = Infinity;
-    for (let i = 0; i < this.n; i += 3) {
-      const dx = x - this.px[i];
-      const dz = z - this.pz[i];
-      const dist = dx * dx + dz * dz;
-      if (dist < best) best = dist;
-    }
-    return Math.sqrt(best);
   }
 
   outline(size: number, padding = 6): { d: string; start: [number, number] } {

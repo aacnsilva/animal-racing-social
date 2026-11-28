@@ -43,6 +43,16 @@ impl MarketKind {
         })
     }
 
+    pub fn for_market(
+        market_id: i64,
+        kind: &str,
+        params: &serde_json::Value,
+    ) -> Option<MarketKind> {
+        MarketKind::from_json(kind, params)
+            .inspect_err(|err| tracing::warn!(marketId = %market_id, "market {market_id}: {err}"))
+            .ok()
+    }
+
     pub fn probability(self, table: &ProbabilityTable, entrant: usize) -> f64 {
         match self {
             MarketKind::FinishPosition(position) => table.finish_position(entrant, position),
@@ -59,6 +69,16 @@ impl MarketKind {
 
 fn against(probability: f64) -> f64 {
     (1.0 - probability).clamp(0.0, 1.0)
+}
+
+pub fn quote(
+    kind: MarketKind,
+    table: &ProbabilityTable,
+    entrant: usize,
+    margin: f64,
+) -> (f64, f64) {
+    let probability = floor_probability(kind.probability(table, entrant), table.runs);
+    (price(probability, margin), round_probability(probability))
 }
 
 pub fn floor_probability(probability: f64, runs: u32) -> f64 {

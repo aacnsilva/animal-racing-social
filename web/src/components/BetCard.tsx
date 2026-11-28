@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { api, ApiError } from '../lib/api';
+import { api } from '../lib/api';
 import { onBet, onCashoutRejected, publishBet, refreshWallet, watchBet } from '../lib/app';
 import { uuid } from '../lib/crypto';
-import { friendlyCode, friendlyError } from '../lib/errors';
+import { betPrice, outcomeTone } from '../lib/bets';
+import { errorCode, friendlyCode, friendlyError } from '../lib/errors';
 import { fmtDateTime, fmtPoints, fmtPrice, fmtTime, legPrice, marketLabel, selectionLabel } from '../lib/format';
 import { Link } from '../lib/router';
 import type { Bet, CashOutQuote, Race } from '../lib/types';
+import { Notice } from './ui';
 
 export type LiveCashout = { amount: number; quoteId: string; at: number };
 
 type CashState = { kind: 'idle' | 'sending' | 'pending' | 'error' | 'rejected'; message?: string; code?: string };
 
-export function CashOut({ bet, live, poll }: { bet: Bet; live?: LiveCashout; poll: boolean }) {
+function CashOut({ bet, live, poll }: { bet: Bet; live?: LiveCashout; poll: boolean }) {
   const [fetched, setFetched] = useState<LiveCashout | null>(null);
   const [unavailable, setUnavailable] = useState<{ code: string; at: number } | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -27,7 +29,7 @@ export function CashOut({ bet, live, poll }: { bet: Bet; live?: LiveCashout; pol
       return value;
     } catch (error) {
       setFetched(null);
-      setUnavailable({ code: error instanceof ApiError ? error.code : 'UNKNOWN', at: Date.now() });
+      setUnavailable({ code: errorCode(error), at: Date.now() });
       return null;
     }
   }, [bet.id]);
@@ -113,7 +115,7 @@ export function CashOut({ bet, live, poll }: { bet: Bet; live?: LiveCashout; pol
       stopWatch.current?.();
       stopWatch.current = watchBet(bet.id, (b) => b.status !== 'ACCEPTED', 25_000);
     } catch (error) {
-      const code = error instanceof ApiError ? error.code : 'UNKNOWN';
+      const code = errorCode(error);
       if (code === 'QUOTE_EXPIRED' && attempt < 3) {
         const next = await fetchQuote();
         if (next && next.amount >= minAmount) return confirm(next, attempt + 1, minAmount);
@@ -167,13 +169,9 @@ export function CashOut({ bet, live, poll }: { bet: Bet; live?: LiveCashout; pol
         </span>
       )}
       {state.kind !== 'idle' && state.message && (
-        <div
-          className={`notice small ${state.kind === 'error' || state.kind === 'rejected' ? 'error' : 'info'}`}
-          style={{ width: '100%' }}
-        >
+        <Notice tone={`small ${outcomeTone(state.kind)}`} code={state.code}>
           {state.message}
-          {state.code && <span className="code">{state.code}</span>}
-        </div>
+        </Notice>
       )}
     </div>
   );
@@ -202,8 +200,17 @@ export function BetCard({
   live?: LiveCashout;
   cashout: 'live' | 'manual' | 'none';
 }) {
-  const price = bet.lockedPrice ?? bet.legs.reduce((p, leg) => p * legPrice(leg), 1);
+  const price = betPrice(bet);
   const potential = Math.floor(bet.stake * price);
+  const figures: Partial<Record<Bet['status'], [string, number | null, string?]>> = {
+    WON: ['Paid', bet.payout, 'var(--accent)'],
+    LOST: ['Lost', bet.stake, 'var(--danger)'],
+    CASHED_OUT: ['Cashed out', bet.cashOutAmount ?? bet.payout],
+    ACCEPTED: ['To return', potential],
+    PENDING: ['To return', potential],
+    VOID: ['Refunded', bet.payout ?? bet.stake],
+  };
+  const figure = figures[bet.status];
   const firstLeg = bet.legs[0];
   const title =
     bet.type === 'COMBO'
@@ -253,38 +260,17 @@ export function BetCard({
         <span>
           Price <b>{fmtPrice(price)}</b>
         </span>
-        {bet.status === 'WON' && (
+        {figure && (
           <span>
-            Paid <b style={{ color: 'var(--accent)' }}>{fmtPoints(bet.payout)}</b>
-          </span>
-        )}
-        {bet.status === 'LOST' && (
-          <span>
-            Lost <b style={{ color: 'var(--danger)' }}>{fmtPoints(bet.stake)}</b>
-          </span>
-        )}
-        {bet.status === 'CASHED_OUT' && (
-          <span>
-            Cashed out <b>{fmtPoints(bet.cashOutAmount ?? bet.payout)}</b>
-          </span>
-        )}
-        {(bet.status === 'ACCEPTED' || bet.status === 'PENDING') && (
-          <span>
-            To return <b>{fmtPoints(potential)}</b>
-          </span>
-        )}
-        {bet.status === 'VOID' && (
-          <span>
-            Refunded <b>{fmtPoints(bet.payout ?? bet.stake)}</b>
+            {figure[0]} <b style={figure[2] ? { color: figure[2] } : undefined}>{fmtPoints(figure[1])}</b>
           </span>
         )}
         <span className="muted">{fmtDateTime(bet.requestedAt)}</span>
       </div>
       {bet.status === 'REJECTED' && bet.rejectReason && (
-        <div className="notice error small">
+        <Notice tone="error small" code={bet.rejectReason}>
           {friendlyCode(bet.rejectReason)}
-          <span className="code">{bet.rejectReason}</span>
-        </div>
+        </Notice>
       )}
       {bet.status === 'ACCEPTED' && cashout !== 'none' && <CashOut bet={bet} live={live} poll={cashout === 'live'} />}
     </div>

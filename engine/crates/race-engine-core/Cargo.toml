@@ -14,10 +14,5 @@ sha2.workspace = true
 hex.workspace = true
 libm.workspace = true
 
-[dev-dependencies]
-rand_core.workspace = true
-rand_chacha.workspace = true
-serde_json.workspace = true
-
 [lints]
 workspace = true

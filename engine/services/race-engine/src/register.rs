@@ -4,11 +4,10 @@ use race_engine_core::{ENGINE_VERSION, LoadedParams, core_version, default_param
 
 pub async fn register_engine_version(db: &Db) -> Res<()> {
     let params = default_params().map_err(|err| format!("embedded params invalid: {err}"))?;
-    if params.version() != ENGINE_VERSION {
+    if params.params.version != ENGINE_VERSION {
         return Err(format!(
             "embedded params version {} != engine {}",
-            params.version(),
-            ENGINE_VERSION
+            params.params.version, ENGINE_VERSION
         ));
     }
     let hash = hex::decode(&params.hash).context("params hash")?;

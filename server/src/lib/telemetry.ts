@@ -138,14 +138,18 @@ export function injectHeaders(from: Context = context.active()): Record<string, 
 
 type HeaderValue = string | Buffer | (string | Buffer)[] | undefined;
 
-export function extractContext(headers: Record<string, HeaderValue> | undefined | null): Context {
-  const carrier: Record<string, string> = {};
+export function headerStrings(headers: Record<string, HeaderValue> | undefined | null): Record<string, string> {
+  const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers ?? {})) {
-    if (value === undefined) continue;
     const first = Array.isArray(value) ? value[0] : value;
-    if (first !== undefined) carrier[key.toLowerCase()] = first.toString();
+    if (first !== undefined) result[key] = first.toString();
   }
-  return propagation.extract(ROOT_CONTEXT, carrier);
+  return result;
+}
+
+export function extractContext(headers: Record<string, HeaderValue> | undefined | null): Context {
+  const carrier = Object.entries(headerStrings(headers)).map(([key, value]) => [key.toLowerCase(), value]);
+  return propagation.extract(ROOT_CONTEXT, Object.fromEntries(carrier));
 }
 
 export function hasRemoteParent(ctx: Context): boolean {

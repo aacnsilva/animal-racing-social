@@ -1,6 +1,6 @@
-import { decodeCursor, page, pageLimit } from '../../lib/cursor.ts';
+import { page } from '../../lib/cursor.ts';
 import { many, one, type Row } from '../../lib/db.ts';
-import { ApiError, pathId, v, type Router } from '../../lib/http.ts';
+import { ApiError, found, pathId, v, type Router } from '../../lib/http.ts';
 import { iso } from '../../lib/time.ts';
 import { activeSeason, seasonJson, type SeasonRow } from '../../lib/seasons.ts';
 import { BOARDS, type Board } from '../../domain/leaderboard.ts';
@@ -8,7 +8,7 @@ import { SPECIES } from '../../domain/species.ts';
 import { animalDetail, animalSummary } from '../../read/animals.ts';
 import { framesFor } from '../../read/podium.ts';
 import { RACE_SELECT, raceJson } from '../../read/races.ts';
-import { optionalUser, type Deps } from './context.ts';
+import { optionalUser, paging, type Deps } from './context.ts';
 
 export function venueJson(row: Row) {
   return {
@@ -98,16 +98,13 @@ export function catalogRoutes(router: Router, deps: Deps): void {
   });
 
   router.get('/v1/seasons/current', async () => {
-    const season = await activeSeason(deps.pool);
-    if (!season) throw new ApiError(404, 'NOT_FOUND', 'No active season');
-    return seasonJson(season);
+    return seasonJson(found(await activeSeason(deps.pool), 'No active season'));
   });
 
   router.get('/v1/seasons/:seasonId/leaderboards/:board', async (ctx) => {
-    const season = await one<SeasonRow>(deps.pool, 'SELECT * FROM season.seasons WHERE season_id = $1', [
-      pathId(ctx, 'seasonId'),
-    ]);
-    if (!season) throw new ApiError(404, 'NOT_FOUND', 'Unknown season');
+    const seasonId = pathId(ctx, 'seasonId');
+    const row = await one<SeasonRow>(deps.pool, 'SELECT * FROM season.seasons WHERE season_id = $1', [seasonId]);
+    const season = found(row, 'Unknown season');
     const board = v.oneOf(ctx.params.board, 'board', BOARDS);
     const limit = ctx.query.get('limit') ? v.int(ctx.query.get('limit'), 'limit', { min: 1, max: 200 }) : 50;
     return leaderboard(deps, season, board, limit, optionalUser(ctx)?.userId ?? null, ctx.query.get('around') === 'me');
@@ -130,19 +127,17 @@ export function catalogRoutes(router: Router, deps: Deps): void {
       `SELECT * FROM racing.venues WHERE venue_id = $1 AND ($2::int IS NULL OR version = $2) ORDER BY version DESC LIMIT 1`,
       [ctx.params.venueId, version],
     );
-    if (!row) throw new ApiError(404, 'NOT_FOUND', 'Unknown venue');
-    return venueJson(row);
+    return venueJson(found(row, 'Unknown venue'));
   });
 
   router.get('/v1/venues/:venueId/history', async (ctx) => {
-    const limit = pageLimit(ctx.query);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+    const { limit, cursor } = paging(ctx);
     const rows = await many(
       deps.pool,
       `${RACE_SELECT} WHERE r.venue_id = $1 AND r.status IN ('FINISHED', 'SETTLED')
          AND ($2::timestamptz IS NULL OR (r.start_at, r.race_id) < ($2, $3::bigint))
        ORDER BY r.start_at DESC, r.race_id DESC LIMIT $4`,
-      [ctx.params.venueId, cursor?.[0] ?? null, cursor?.[1] ?? '0', limit + 1],
+      [ctx.params.venueId, ...cursor, limit + 1],
     );
     return page(
       rows.map((row) => raceJson(row)),
@@ -152,8 +147,7 @@ export function catalogRoutes(router: Router, deps: Deps): void {
   });
 
   router.get('/v1/animals', async (ctx) => {
-    const limit = pageLimit(ctx.query, 50);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+    const { limit, cursor } = paging(ctx, 50);
     const status = ctx.query.get('status') ? v.oneOf(ctx.query.get('status'), 'status', ['ACTIVE', 'RETIRED']) : null;
     const species = ctx.query.get('species') ? v.oneOf(ctx.query.get('species'), 'species', SPECIES) : null;
     const rows = await many(
@@ -161,7 +155,7 @@ export function catalogRoutes(router: Router, deps: Deps): void {
       `SELECT * FROM stable.animals WHERE ($1::text IS NULL OR species = $1) AND ($2::text IS NULL OR status = $2)
          AND ($3::text IS NULL OR (name, animal_id) > ($3, $4::bigint))
        ORDER BY name, animal_id LIMIT $5`,
-      [species, status, cursor?.[0] ?? null, cursor?.[1] ?? '0', limit + 1],
+      [species, status, ...cursor, limit + 1],
     );
     return page(rows.map(animalSummary), limit, (animal) => [animal.name, animal.id]);
   });
@@ -184,8 +178,7 @@ export function catalogRoutes(router: Router, deps: Deps): void {
 
   router.get('/v1/animals/:animalId/history', async (ctx) => {
     const animalId = pathId(ctx, 'animalId');
-    const limit = pageLimit(ctx.query);
-    const cursor = decodeCursor(ctx.query.get('cursor'));
+    const { limit, cursor } = paging(ctx);
     const rows = await many(
       deps.pool,
       `SELECT r.race_id, r.finished_at, r.start_at, r.race_class, r.venue_id, v.name AS venue_name, e.official_position, e.result_status, e.finish_time_ms,
@@ -197,7 +190,7 @@ export function catalogRoutes(router: Router, deps: Deps): void {
        WHERE e.animal_id = $1 AND r.status IN ('FINISHED', 'SETTLED')
          AND ($2::timestamptz IS NULL OR (r.start_at, r.race_id) < ($2, $3::bigint))
        ORDER BY r.start_at DESC, r.race_id DESC LIMIT $4`,
-      [animalId, cursor?.[0] ?? null, cursor?.[1] ?? '0', limit + 1],
+      [animalId, ...cursor, limit + 1],
     );
     const result = page(rows, limit, (row) => [row.start_at.toISOString(), row.race_id]);
     return {

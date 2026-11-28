@@ -43,21 +43,7 @@ export type GameEvents = {
   onReady: () => void;
 };
 
-type Net = {
-  has: number;
-  t0: number;
-  x0: number;
-  z0: number;
-  h0: number;
-  p0: number;
-  t1: number;
-  x1: number;
-  z1: number;
-  h1: number;
-  v1: number;
-  p1: number;
-  flags: number;
-};
+type Net = { has: number; t0: number; t1: number; prev: WorldSample; next: WorldSample };
 
 type Racer = {
   entry: GridEntry;
@@ -80,17 +66,20 @@ type Racer = {
 };
 
 const INTERP_DELAY_MS = 150;
+const EMPTY_SAMPLE: WorldSample = [0, 0, 0, 0, 0, 0, 0];
 const SEND_MS = 80;
 const WARM_LIMIT_MS = 12_000;
 const pose: Pose = { x: 0, z: 0, heading: 0, tx: 0, tz: 0, nx: 0, nz: 0 };
 const botState: BotState = { s: 0, lat: 0, speed: 0, boosting: false };
 
-function lerpAngle(a: number, b: number, t: number): number {
-  let d = b - a;
+function wrapAngle(angle: number): number {
+  let d = angle;
   while (d > Math.PI) d -= Math.PI * 2;
   while (d < -Math.PI) d += Math.PI * 2;
-  return a + d * t;
+  return d;
 }
+
+const lerpAngle = (a: number, b: number, t: number) => a + wrapAngle(b - a) * t;
 
 function labelSprite(name: string, color: string): { sprite: THREE.Sprite; dispose: () => void } {
   const canvas = document.createElement('canvas');
@@ -372,10 +361,7 @@ export class Game {
       boosting: false,
       finishMs: null,
       plan: kind === 'bot' ? planBot(this.track, this.setup.laps, this.setup.seed, entry) : null,
-      net:
-        kind === 'remote'
-          ? { has: 0, t0: 0, x0: 0, z0: 0, h0: 0, p0: 0, t1: 0, x1: 0, z1: 0, h1: 0, v1: 0, p1: 0, flags: 0 }
-          : null,
+      net: kind === 'remote' ? { has: 0, t0: 0, t1: 0, prev: EMPTY_SAMPLE, next: EMPTY_SAMPLE } : null,
       label,
       emit: 0,
       dustAt: 0,
@@ -468,17 +454,9 @@ export class Game {
       const net = racer?.net;
       if (!net) continue;
       net.t0 = net.t1;
-      net.x0 = net.x1;
-      net.z0 = net.z1;
-      net.h0 = net.h1;
-      net.p0 = net.p1;
+      net.prev = net.next;
       net.t1 = serverTime;
-      net.x1 = sample[1];
-      net.z1 = sample[2];
-      net.h1 = sample[3];
-      net.v1 = sample[4];
-      net.p1 = sample[5];
-      net.flags = sample[6];
+      net.next = sample;
       net.has = Math.min(2, net.has + 1);
     }
   }
@@ -532,13 +510,18 @@ export class Game {
   private autopilot(controls: Controls): void {
     const body = this.body;
     this.track.pose(body.progress + 12 + body.speed * 0.5, 0, pose);
-    let diff = Math.atan2(pose.x - body.x, pose.z - body.z) - body.heading;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
+    const diff = wrapAngle(Math.atan2(pose.x - body.x, pose.z - body.z) - body.heading);
     controls.steer = Math.max(-1, Math.min(1, diff * 3));
     controls.throttle = body.speed < this.stats.top * 0.5 ? 1 : 0;
     controls.brake = 0;
     controls.boost = false;
+  }
+
+  private bump(cooldown: number, shake: number, vibrate: number): void {
+    this.bumpCooldown = cooldown;
+    this.shake = Math.max(this.shake, shake);
+    this.sound.bump();
+    if (navigator.vibrate) navigator.vibrate(vibrate);
   }
 
   private interact(clock: number): void {
@@ -556,12 +539,7 @@ export class Game {
         body.x -= (dx / dist) * push;
         body.z -= (dz / dist) * push;
         body.speed *= 0.992;
-        if (this.bumpCooldown <= 0) {
-          this.bumpCooldown = 0.5;
-          this.shake = Math.max(this.shake, 0.35);
-          this.sound.bump();
-          if (navigator.vibrate) navigator.vibrate(30);
-        }
+        if (this.bumpCooldown <= 0) this.bump(0.5, 0.35, 30);
       }
       const ahead = dx * fx + dz * fz;
       const aside = Math.abs(dx * fz - dz * fx);
@@ -639,12 +617,7 @@ export class Game {
       }
     }
     this.bumpCooldown = Math.max(0, this.bumpCooldown - dt);
-    if (body.bump > 0.9 && this.bumpCooldown <= 0) {
-      this.bumpCooldown = 0.4;
-      this.shake = Math.max(this.shake, 0.5);
-      this.sound.bump();
-      if (navigator.vibrate) navigator.vibrate(40);
-    }
+    if (body.bump > 0.9 && this.bumpCooldown <= 0) this.bump(0.4, 0.5, 40);
     if (body.boosting && !this.wasBoosting) {
       this.sound.boost();
       this.fovKick = Math.max(this.fovKick, 0.7);
@@ -718,21 +691,15 @@ export class Game {
         if (racer.finishMs === null && clock >= racer.plan.finishMs) racer.finishMs = racer.plan.finishMs;
       } else if (racer.net && racer.net.has > 0) {
         const net = racer.net;
-        if (net.has < 2) {
-          racer.x = net.x1;
-          racer.z = net.z1;
-          racer.heading = net.h1;
-          racer.progress = net.p1;
-        } else {
-          const span = Math.max(1, net.t1 - net.t0);
-          const t = Math.max(0, Math.min(1.6, (renderTime - net.t0) / span));
-          racer.x = net.x0 + (net.x1 - net.x0) * t;
-          racer.z = net.z0 + (net.z1 - net.z0) * t;
-          racer.heading = lerpAngle(net.h0, net.h1, Math.min(1, t));
-          racer.progress = net.p0 + (net.p1 - net.p0) * t;
-        }
-        racer.speed = renderTime - net.t1 > 1500 ? 0 : net.v1;
-        racer.boosting = (net.flags & 1) === 1;
+        const [, x0, z0, h0, , p0] = net.prev;
+        const [, x1, z1, h1, v1, p1, flags] = net.next;
+        const t = net.has < 2 ? 1 : Math.max(0, Math.min(1.6, (renderTime - net.t0) / Math.max(1, net.t1 - net.t0)));
+        racer.x = x0 + (x1 - x0) * t;
+        racer.z = z0 + (z1 - z0) * t;
+        racer.heading = net.has < 2 ? h1 : lerpAngle(h0, h1, Math.min(1, t));
+        racer.progress = p0 + (p1 - p0) * t;
+        racer.speed = renderTime - net.t1 > 1500 ? 0 : v1;
+        racer.boosting = (flags & 1) === 1;
       }
       racer.rig.root.position.set(racer.x, 0.04, racer.z);
       racer.rig.root.rotation.y = racer.heading;

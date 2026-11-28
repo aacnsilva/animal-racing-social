@@ -68,7 +68,7 @@ class FinishPass extends Pass {
   }
 }
 
-export type Tier = { pixelRatio: number; bloom: boolean; shadow: number; detail: number; direct?: boolean };
+type Tier = { pixelRatio: number; bloom: boolean; shadow: number; detail: number; direct?: boolean };
 
 const TIERS: Tier[] = [
   { pixelRatio: 2, bloom: true, shadow: 2048, detail: 1 },

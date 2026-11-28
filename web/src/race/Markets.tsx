@@ -1,5 +1,5 @@
 import { memo, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { ErrorNotice, Lane, Spinner } from '../components/ui';
+import { ErrorNotice, Lane, Panel, Spinner } from '../components/ui';
 import { api } from '../lib/api';
 import { fmtPrice, marketLabelOf } from '../lib/format';
 import type { Entrant, Market, Race } from '../lib/types';
@@ -102,7 +102,7 @@ function MarketCardInner({
         <h3>{marketLabelOf(market)}</h3>
         <MarketStatusChip status={market.status} />
       </div>
-      {market.type !== 'TRICAST' && market.status !== 'RESULTED' && closingNote(market) && (
+      {market.type !== 'TRICAST' && market.status !== 'RESULTED' && (
         <div className="tiny muted">{closingNote(market)}</div>
       )}
       {market.status === 'SUSPENDED' && <div className="market-veil">Suspended</div>}
@@ -155,7 +155,7 @@ function MarketCardInner({
   );
 }
 
-export const MarketCard = memo(MarketCardInner);
+const MarketCard = memo(MarketCardInner);
 
 type Quote = { price: number; priceVersion: number; probability: number };
 
@@ -284,7 +284,7 @@ function TricastBuilder({
   );
 }
 
-function closingNote(market: Market): string | null {
+function closingNote(market: Market): string {
   if (!market.closesAtLap) return 'Closes before the race starts';
   if (market.type === 'LEADER_AT_LAP' && market.closesAtLap === market.params.lap)
     return `Suspends just before lap ${market.params.lap} completes`;
@@ -317,17 +317,16 @@ export function MarketsPanel({
     .map((m) => m.params.lap);
   const visible = markets.filter((m) => !(m.type === 'LEADER_AT_LAP' && m.status === 'PENDING'));
   return (
-    <section className="card">
-      <div className="card-head">
-        <h2>Markets</h2>
-        <span className="small muted">
-          {race.status === 'LIVE'
-            ? 'In-running: bets are accepted after a short delay.'
-            : bettingOpen
-              ? 'Points only. Prices update live.'
-              : 'Betting is closed.'}
-        </span>
-      </div>
+    <Panel
+      title="Markets"
+      note={
+        race.status === 'LIVE'
+          ? 'In-running: bets are accepted after a short delay.'
+          : bettingOpen
+            ? 'Points only. Prices update live.'
+            : 'Betting is closed.'
+      }
+    >
       {!markets.length && (
         <div className="empty">
           {race.status === 'CANCELLED'
@@ -342,8 +341,7 @@ export function MarketsPanel({
             if (group.types[0] === 'LEADER_AT_LAP' && pendingLaps.length > 0)
               return (
                 <div key={group.title} className="notice info small">
-                  Leader-at-lap markets{pendingLaps.length ? ` (laps ${pendingLaps.join(', ')})` : ''} open when the
-                  race starts.
+                  Leader-at-lap markets (laps {pendingLaps.join(', ')}) open when the race starts.
                 </div>
               );
             return null;
@@ -374,6 +372,6 @@ export function MarketsPanel({
           );
         })}
       </div>
-    </section>
+    </Panel>
   );
 }

@@ -1,15 +1,14 @@
 import * as THREE from 'three';
 import type { TrackPath } from '../lib/track';
-import { loft } from './kit';
+import { loft, paint, type PaintFn } from './kit';
 import {
   Batch,
   blob,
   deepInfield,
   fbm3,
-  instanced,
+  fishGeometry,
   nearestTrack,
   noise3,
-  paint,
   rockPaint,
   school,
   scatter,
@@ -18,12 +17,11 @@ import {
   trackTube,
   tube,
   xf,
-  type PaintFn,
   type Placement,
 } from './water-props';
-import { addAnemones, addCorals, addFish, addGrass, addKelp, addRocks, reefMaterials } from './water-reef';
+import { addKelp, populateReef, reefMaterials } from './water-reef';
 import { backdropMaterial } from './water-shaders';
-import { Stage, sunFrom, warpedGrid, type VenueHints } from './water-stage';
+import { Stage, sunFrom, grow, warpedGrid, type Venue } from './water-stage';
 import { ropeTexture, sandTextures } from './water-textures';
 
 const SUN = sunFrom(55, 150);
@@ -278,7 +276,7 @@ function boat(): THREE.BufferGeometry {
   return b.build();
 }
 
-export function buildOpenSea(track: TrackPath, random: () => number): { stage: Stage; hints: VenueHints } {
+export function buildOpenSea(track: TrackPath, random: () => number): Venue {
   const size = track.size;
   const cx = track.centerX;
   const cz = track.centerZ;
@@ -299,7 +297,6 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
     skyHorizon: '#cfeaf8',
     sunColor: '#fff1cf',
     sunPower: 7,
-    ceiling: [0, 0, 0, 0],
   });
   const inner = track.innerOffset();
   const outer = track.outerOffset();
@@ -317,9 +314,7 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
     return (hit.y - 0.25) * (1 - blend * 0.7) + dune * blend;
   };
 
-  const sand = sandTextures(23, 7);
-  stage.keep(sand.map);
-  stage.keep(sand.normalMap);
+  const sand = stage.keepSet(sandTextures(23, 7));
   const sandMaterial = stage.standard(
     { map: sand.map, normalMap: sand.normalMap, vertexColors: true, roughness: 1 },
     { detail: 0.4, detailScale: 0.045 },
@@ -339,16 +334,16 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
 
   const course = new Batch();
   const raked = new THREE.Color(1.22, 1.18, 1.06);
-  course.copy(trackStrip(track, inner - apron, outer + apron, 0.02, 0.02, 1.5, 1 / 6, raked));
-  course.copy(trackStrip(track, inner - apron - 4.5, inner - apron, -0.75, 0.02, 1.5, 1 / 6, '#ffffff'));
-  course.copy(trackStrip(track, outer + apron, outer + apron + 4.5, 0.02, -0.75, 1.5, 1 / 6, '#ffffff'));
+  course.copy(trackStrip(track, inner - apron, outer + apron, 0.02, 0.02, 1 / 6, raked));
+  course.copy(trackStrip(track, inner - apron - 4.5, inner - apron, -0.75, 0.02, 1 / 6, '#ffffff'));
+  course.copy(trackStrip(track, outer + apron, outer + apron + 4.5, 0.02, -0.75, 1 / 6, '#ffffff'));
   const chalk = new THREE.Color(1.9, 1.9, 1.85);
   for (let lane = 1; lane < track.lanes; lane += 1) {
     const offset = track.laneOffset(lane) + 0.7;
-    course.copy(trackStrip(track, offset - 0.05, offset + 0.05, 0.04, 0.04, 1.5, 1 / 6, chalk));
+    course.copy(trackStrip(track, offset - 0.05, offset + 0.05, 0.04, 0.04, 1 / 6, chalk));
   }
   for (const lateral of [inner - 0.35, outer + 0.35]) {
-    course.copy(trackStrip(track, lateral - 0.16, lateral + 0.16, 0.04, 0.04, 1.5, 1 / 6, chalk));
+    course.copy(trackStrip(track, lateral - 0.16, lateral + 0.16, 0.04, 0.04, 1 / 6, chalk));
   }
   stage.mesh(course.build(), sandMaterial, 'receive');
 
@@ -357,19 +352,10 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
   const buoys: Placement[] = [];
   const samples = track.samples(9).slice(1);
   const spacing = track.lapLength / samples.length;
+  const sag = (s: number) => BUOY_HEIGHT - 0.42 - 0.3 * Math.sin(Math.PI * ((s / spacing) % 1)) ** 2;
   const p = { x: 0, y: 0, z: 0 };
   for (const lateral of [inner - 0.6, outer + 0.6]) {
-    ropes.copy(
-      trackTube(
-        track,
-        lateral,
-        (s) => BUOY_HEIGHT - 0.42 - 0.3 * Math.sin(Math.PI * ((s / spacing) % 1)) ** 2,
-        0.045,
-        4,
-        1.5,
-        1 / 1.28,
-      ),
-    );
+    ropes.copy(trackTube(track, lateral, sag, 0.045, 4, 1 / 1.28));
     for (const s of samples) {
       track.point(s, lateral, p);
       buoys.push({ x: p.x, y: p.y + BUOY_HEIGHT, z: p.z, scale: 1, rot: random() * 6 });
@@ -381,14 +367,8 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
   }
   stage.mesh(ropes.build(), stage.standard({ map: ropeMap, vertexColors: true, roughness: 0.7 }), 'none');
   const buoyColors = [new THREE.Color(2.1, 0.42, 0.04), new THREE.Color(1.7, 0.95, 0.06)];
-  stage.add(
-    stage.shade(
-      instanced(buoy(), stage.standard({ vertexColors: true, roughness: 0.4 }), buoys, (i, out) => {
-        out.copy(buoyColors[i % 2]);
-      }),
-      'cast',
-    ),
-  );
+  const buoyMaterial = stage.standard({ vertexColors: true, roughness: 0.4 });
+  stage.instances(buoy(), buoyMaterial, buoys, (i, out) => out.copy(buoyColors[i % 2]), 'cast');
 
   const materials = reefMaterials(stage);
   const props = new Batch();
@@ -429,7 +409,7 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
     xf(p.x, heightAt(p.x, p.z) - 0.9, p.z, Math.atan2(wreckFrame.tx, wreckFrame.tz) + 0.25, 1, 1, 1, 0.04, 0.3),
   );
   const boulders = [
-    ...scatter(track, random, 26, stage.rect(70), 12, 32, heightAt),
+    ...scatter(track, random, 26, grow(track, 70), 12, 32, heightAt),
     ...trackBand(track, random, 10, true, 10, 26),
   ];
   boulders.forEach((spot, i) => {
@@ -464,101 +444,54 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
     return list;
   };
   const density = track.lapLength / 550;
-  addRocks(
-    stage,
-    materials,
-    grounded([
-      ...trackBand(track, random, Math.round(50 * density), true, 2.6, 9),
-      ...trackBand(track, random, Math.round(50 * density), false, 3, 14, true),
-    ]),
-    0.8,
+  populateReef(stage, materials, {
+    density,
     moss,
-  );
-  addCorals(
-    stage,
-    materials,
-    grounded([
-      ...trackBand(track, random, Math.round(70 * density), true, 2.4, 9),
-      ...trackBand(track, random, Math.round(70 * density), false, 2.8, 13, true),
-    ]),
-    1.2,
-  );
-  addAnemones(
-    stage,
-    materials,
-    grounded([
-      ...trackBand(track, random, Math.round(18 * density), true, 2.2, 6),
-      ...trackBand(track, random, Math.round(18 * density), false, 2.4, 8),
-    ]),
-  );
-  addGrass(
-    stage,
-    materials,
-    grounded([
-      ...trackBand(track, random, Math.round(120 * density), true, 2.2, 16),
-      ...trackBand(track, random, Math.round(120 * density), false, 2.4, 16),
-    ]),
-    1.7,
-  );
-  addKelp(
-    stage,
-    materials,
-    grounded([
-      ...trackBand(track, random, Math.round(90 * density), true, 10, 46),
-      ...deepInfield(track, random, Math.round(34 * density), 32),
-    ]),
-    12,
-  );
+    ground: grounded,
+    rocks: { out: [50, 2.6, 9], in: [50, 3, 14, true], size: 0.8 },
+    corals: { out: [70, 2.4, 9], in: [70, 2.8, 13, true], size: 1.2 },
+    anemones: { out: [18, 2.2, 6], in: [18, 2.4, 8] },
+    grass: { out: [120, 2.2, 16], in: [120, 2.4, 16], height: 1.7 },
+  });
+  const kelp = [
+    ...trackBand(track, random, Math.round(90 * density), true, 10, 46),
+    ...deepInfield(track, random, Math.round(34 * density), 32),
+  ];
+  addKelp(stage, materials, grounded(kelp), 12);
 
-  addFish(
-    stage,
-    materials,
-    { back: '#5e7f95', belly: '#eef4f6', stripe: null },
-    {
-      centres: trackBand(track, random, 6, true, 2, 14).map((spot) => ({ x: spot.x, z: spot.z })),
+  const y = track.maxY;
+  stage.group.add(
+    school(fishGeometry('#5e7f95', '#eef4f6', null), materials.fish, random, {
+      centres: trackBand(track, random, 6, true, 2, 14),
       perSchool: 22,
-      minY: track.maxY + 6,
-      maxY: track.maxY + 14,
+      y: [y + 6, y + 14],
       radius: [10, 22],
       size: [0.7, 1.1],
       speed: [2, 3.4],
       colors: ['#ffffff', '#e6f0f5', '#dfe7ec'],
-    },
-  );
-  addFish(
-    stage,
-    materials,
-    { back: '#e8b53a', belly: '#fbf3d0', stripe: '#2c4a66' },
-    {
-      centres: trackBand(track, random, 4, false, 4, 14).map((spot) => ({ x: spot.x, z: spot.z })),
+    }),
+    school(fishGeometry('#e8b53a', '#fbf3d0', '#2c4a66'), materials.fish, random, {
+      centres: trackBand(track, random, 4, false, 4, 14),
       perSchool: 16,
-      minY: track.maxY + 3,
-      maxY: track.maxY + 9,
+      y: [y + 3, y + 9],
       radius: [7, 14],
       size: [0.6, 1.0],
       speed: [1.4, 2.4],
       colors: ['#ffffff', '#fff0c9'],
-    },
-  );
-  const giantCentres = trackBand(track, random, 3, true, 34, 52).map((spot) => ({ x: spot.x, z: spot.z }));
-  stage.add(
+    }),
     school(whale(), materials.giant, random, {
-      centres: giantCentres,
+      centres: trackBand(track, random, 3, true, 34, 52),
       perSchool: 1,
-      minY: track.maxY + 11,
-      maxY: track.maxY + 16,
+      y: [y + 11, y + 16],
       radius: [30, 42],
       size: [12, 15],
       speed: [1.8, 2.6],
       colors: ['#ffffff'],
     }),
-  );
-  stage.add(
     school(manta(), materials.giant, random, {
-      centres: trackBand(track, random, 3, false, 20, 30).map((spot) => ({ x: spot.x, z: spot.z })),
+      centres: trackBand(track, random, 3, false, 20, 30),
       perSchool: 2,
-      minY: track.maxY + 12,
-      maxY: track.maxY + 17,
+      y: [y + 12, y + 17],
       radius: [16, 26],
       size: [4.5, 6],
       speed: [1.6, 2.4],
@@ -590,18 +523,5 @@ export function buildOpenSea(track: TrackPath, random: () => number): { stage: S
     16,
   );
 
-  return {
-    stage,
-    hints: {
-      fog: {
-        water: { color: '#1a6fa3', near: 1, far: 85 },
-        air: { color: '#cfe6f4', near: size * 1.5, far: size * 6 },
-      },
-      background: { water: '#1a6fa3', air: null },
-      sun: { direction: SUN.clone(), color: '#fff1cf', intensity: 3 },
-      ambient: { sky: '#8fd0f0', ground: '#2a6f93', intensity: 1 },
-      environmentIntensity: 0.35,
-      indoor: false,
-    },
-  };
+  return { stage, air: { color: '#cfe6f4', near: size * 1.5, far: size * 6 } };
 }

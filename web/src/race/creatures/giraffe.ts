@@ -1,8 +1,8 @@
 import * as THREE from 'three';
-import { pixelTexture, tileFbm, triplanarDetail } from '../kit';
+import { memo, pixelTexture, tileFbm, triplanarDetail, type Paint } from '../kit';
 import { addJockey } from './jockey';
-import { buildQuadruped, type BuildContext, type QuadSpec } from './quadruped';
-import { atlasCell, BLANK_UV, laneIndex, type AnimalRig } from './rig';
+import { buildQuadruped, type QuadSpec } from './quadruped';
+import { atlasCell, BLANK_UV, laneIndex, type AnimalRig, type RigBuilder } from './rig';
 
 type Pattern = { cream: string; patch: [number, number, number]; line: number; cells: number; jag: number };
 
@@ -12,11 +12,7 @@ const PATTERNS: Pattern[] = [
   { cream: '#f0dfbb', patch: [0.6, 0.36, 0.16], line: 0.1, cells: 5, jag: 0.5 },
 ];
 
-const textures = new Map<number, THREE.Texture>();
-
-function patchTexture(index: number): THREE.Texture {
-  const cached = textures.get(index);
-  if (cached) return cached;
+const patchTexture = memo((index: number) => {
   const pattern = PATTERNS[index];
   const size = 512;
   const cells = pattern.cells;
@@ -38,7 +34,7 @@ function patchTexture(index: number): THREE.Texture {
   const warpA = tileFbm(size, 6, 3, 5 + index);
   const warpB = tileFbm(size, 6, 3, 9 + index);
   const grain = tileFbm(size, 40, 2, 21);
-  const texture = pixelTexture(size, (px, py, i) => {
+  return pixelTexture(size, (px, py, i) => {
     const x = px / size + (warpA[i] - 0.5) * 0.05 * pattern.jag;
     const y = py / size + (warpB[i] - 0.5) * 0.05 * pattern.jag;
     let first = 9;
@@ -71,9 +67,7 @@ function patchTexture(index: number): THREE.Texture {
     const b = 1 + (pattern.patch[2] * tone * depth - 1) * inside;
     return [r ** (1 / 2.2), g ** (1 / 2.2), b ** (1 / 2.2)];
   });
-  textures.set(index, texture);
-  return texture;
-}
+});
 
 const HOOF = new THREE.Color('#2a221b');
 
@@ -93,12 +87,12 @@ export function buildGiraffe(laneHex: string): AnimalRig {
     if (position.y < 0.1) out.copy(HOOF);
   };
 
-  const build = (ctx: BuildContext) => {
-    const shade: NonNullable<Parameters<BuildContext['loft']>[1]>['paint'] = (out, angle) => {
+  const build = (ctx: RigBuilder) => {
+    const shade: Paint = (out, angle) => {
       const s = Math.sin(angle);
       if (s < -0.35) out.lerp(pale, Math.min(1, (-0.35 - s) * 2.2));
     };
-    ctx.coat.push(
+    ctx.skin.push(
       ctx.loft(
         [
           { p: [0, 2.1, -0.8], rx: 0.04, ry: 0.04, w: 'pelvis' },
@@ -167,7 +161,7 @@ export function buildGiraffe(laneHex: string): AnimalRig {
       ],
       { color: cream, ref: [0, 0, 1], segments: 7, sub: 2, detail: 0 },
     );
-    ctx.both(ctx.coat, horn);
+    ctx.both(ctx.skin, horn);
     const ear = ctx.loft(
       [
         { p: [0.085, 4.66, 1.4], rx: 0.02, ry: 0.035, w: 'head' },
@@ -176,7 +170,7 @@ export function buildGiraffe(laneHex: string): AnimalRig {
       ],
       { color: pale, ref: [0, 1, 0], segments: 6, sub: 2, detail: 0 },
     );
-    ctx.both(ctx.coat, ear);
+    ctx.both(ctx.skin, ear);
     const eye = ctx.loft(
       [
         { p: [0.072, 4.575, 1.6], rx: 0.004, ry: 0.004, w: 'head' },

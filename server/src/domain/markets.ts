@@ -1,10 +1,13 @@
-export type MarketType =
-  | 'FINISH_POSITION'
-  | 'TOP_N'
-  | 'AGAINST_FINISH_POSITION'
-  | 'AGAINST_TOP_N'
-  | 'TRICAST'
-  | 'LEADER_AT_LAP';
+export const MARKET_TYPES = [
+  'FINISH_POSITION',
+  'TOP_N',
+  'AGAINST_FINISH_POSITION',
+  'AGAINST_TOP_N',
+  'TRICAST',
+  'LEADER_AT_LAP',
+] as const;
+
+export type MarketType = (typeof MARKET_TYPES)[number];
 
 export type TemplateEntry = {
   type: MarketType;
@@ -33,15 +36,6 @@ export type MarketSpec = {
 };
 
 export type TickEntrantLike = { id: string; dist: number; speed: number; pos: number; state: string };
-
-export const MARKET_TYPES: readonly MarketType[] = [
-  'FINISH_POSITION',
-  'TOP_N',
-  'AGAINST_FINISH_POSITION',
-  'AGAINST_TOP_N',
-  'TRICAST',
-  'LEADER_AT_LAP',
-];
 
 export function leaderLaps(laps: number, every: number): number[] {
   const result: number[] = [];
@@ -116,6 +110,12 @@ function closingLap(closes: TemplateEntry['closes'], laps: number): number | nul
   return null;
 }
 
+const CLOSING_MINIMUMS = [
+  ['lapsBeforeEnd', 0],
+  ['lapsBeforeHalf', 0],
+  ['lapsBeforeCheckpoint', 1],
+] as const;
+
 export function validateTemplate(entries: unknown): TemplateEntry[] {
   if (!Array.isArray(entries) || entries.length === 0) throw new Error('markets must be a non-empty array');
   return entries.map((raw, index) => {
@@ -131,15 +131,11 @@ export function validateTemplate(entries: unknown): TemplateEntry[] {
       !((entry.params?.n ?? 0) >= 2 && (entry.params?.n ?? 0) <= 5)
     )
       throw new Error(`markets[${index}].params.n must be 2..5`);
-    const lapsBeforeEnd = entry.closes?.lapsBeforeEnd;
-    if (lapsBeforeEnd !== undefined && !(Number.isInteger(lapsBeforeEnd) && lapsBeforeEnd >= 0))
-      throw new Error(`markets[${index}].closes.lapsBeforeEnd must be an integer ≥ 0`);
-    const lapsBeforeHalf = entry.closes?.lapsBeforeHalf;
-    if (lapsBeforeHalf !== undefined && !(Number.isInteger(lapsBeforeHalf) && lapsBeforeHalf >= 0))
-      throw new Error(`markets[${index}].closes.lapsBeforeHalf must be an integer ≥ 0`);
-    const lapsBeforeCheckpoint = entry.closes?.lapsBeforeCheckpoint;
-    if (lapsBeforeCheckpoint !== undefined && !(Number.isInteger(lapsBeforeCheckpoint) && lapsBeforeCheckpoint >= 1))
-      throw new Error(`markets[${index}].closes.lapsBeforeCheckpoint must be an integer ≥ 1`);
+    for (const [key, min] of CLOSING_MINIMUMS) {
+      const value = entry.closes?.[key];
+      if (value !== undefined && !(Number.isInteger(value) && value >= min))
+        throw new Error(`markets[${index}].closes.${key} must be an integer ≥ ${min}`);
+    }
     if (entry.type === 'LEADER_AT_LAP' && !((entry.every ?? 0) >= 1))
       throw new Error(`markets[${index}].every must be ≥ 1`);
     return entry;

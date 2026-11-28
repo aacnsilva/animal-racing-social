@@ -2,7 +2,7 @@ use rand_core::Rng;
 
 use crate::error::EngineError;
 use crate::hidden::{PRIOR, Posterior};
-use crate::rng::{SharedStream, Streams, fast_rng};
+use crate::rng::{Stream, Streams, fast_rng};
 use crate::script::{EntrantState, EventKind, RaceScript};
 use crate::sim::{Phase, PreparedRace, Sim};
 
@@ -84,11 +84,12 @@ pub fn check_revealed(
     revealed: &RevealedState,
 ) -> Result<Vec<usize>, EngineError> {
     if revealed.entrants.len() != race.entrants.len() {
-        return Err(EngineError::InvalidInputs(format!(
+        bail!(
+            InvalidInputs,
             "revealed state has {} entrants, race has {}",
             revealed.entrants.len(),
             race.entrants.len()
-        )));
+        );
     }
     let mut mapping = Vec::with_capacity(revealed.entrants.len());
     for entrant in &revealed.entrants {
@@ -96,18 +97,13 @@ pub fn check_revealed(
             .entrant_index(&entrant.id)
             .ok_or_else(|| EngineError::InvalidInputs(format!("unknown entrant {}", entrant.id)))?;
         if mapping.contains(&index) {
-            return Err(EngineError::InvalidInputs(format!(
-                "duplicate entrant {}",
-                entrant.id
-            )));
+            bail!(InvalidInputs, "duplicate entrant {}", entrant.id);
         }
         mapping.push(index);
     }
     for (lap, id) in &revealed.lap_leaders {
         if *lap == 0 || *lap > race.track.laps || race.entrant_index(id).is_none() {
-            return Err(EngineError::InvalidInputs(format!(
-                "invalid lap leader {id} at lap {lap}"
-            )));
+            bail!(InvalidInputs, "invalid lap leader {id} at lap {lap}");
         }
     }
     Ok(mapping)
@@ -153,7 +149,7 @@ fn restore<S: Streams>(
     let mut kick_lock: Vec<(usize, f64)> = Vec::new();
     let hidden = posteriors(race, revealed, mapping);
     for (index, given) in hidden.iter().enumerate() {
-        sim.draw_hidden_given(index, streams, given);
+        sim.draw_hidden(index, streams, given);
     }
     for (position, entrant) in revealed.entrants.iter().enumerate() {
         let index = mapping[position];
@@ -216,12 +212,8 @@ fn restore<S: Streams>(
             sim.lap_leaders[(*lap - 1) as usize] = Some((index, revealed.tick));
         }
     }
-    let leader_dist = sim
-        .runners
-        .iter()
-        .map(|runner| runner.dist)
-        .fold(0.0, f64::max);
-    let completed = (libm::floor(leader_dist / race.track.lap_length) as u32).min(race.track.laps);
+    let completed =
+        (libm::floor(sim.leader_dist() / race.track.lap_length) as u32).min(race.track.laps);
     if completed > 0 {
         let positions = sim.positions();
         if let Some(current_leader) = positions.iter().position(|position| *position == 1) {
@@ -240,10 +232,9 @@ pub fn simulate_from<R: Rng>(
     revealed: Option<&RevealedState>,
     rng: &mut R,
 ) -> Result<Outcome, EngineError> {
-    let mapping = match revealed {
-        Some(state) => Some(check_revealed(race, state)?),
-        None => None,
-    };
+    let mapping = revealed
+        .map(|state| check_revealed(race, state))
+        .transpose()?;
     Ok(run_outcome(race, revealed, mapping.as_deref(), rng))
 }
 
@@ -253,7 +244,7 @@ fn run_outcome<R: Rng>(
     mapping: Option<&[usize]>,
     rng: &mut R,
 ) -> Outcome {
-    let mut streams = SharedStream::new(rng);
+    let mut streams = Stream::new(rng);
     let mut sim = Sim::new(race, false);
     match (revealed, mapping) {
         (Some(state), Some(map)) => restore(&mut sim, state, map, &mut streams),
@@ -407,14 +398,14 @@ pub fn estimate_probabilities(
     threads: usize,
     seed: [u8; 32],
 ) -> Result<ProbabilityTable, EngineError> {
-    let mapping = match revealed {
-        Some(state) => Some(check_revealed(race, state)?),
-        None => None,
-    };
+    let mapping = revealed
+        .map(|state| check_revealed(race, state))
+        .transpose()?;
     let threads = threads.max(1).min(runs.max(1) as usize);
     let entrants = race.entrants.len();
     let laps = race.track.laps as usize;
-    let counters: Vec<ProbabilityCounter> = std::thread::scope(|scope| {
+    let mut total = ProbabilityCounter::new(entrants, laps);
+    std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|worker| {
                 let share =
@@ -425,25 +416,15 @@ pub fn estimate_probabilities(
                     rng.set_stream(worker as u64);
                     let mut counter = ProbabilityCounter::new(entrants, laps);
                     for _ in 0..share {
-                        let outcome = run_outcome(race, revealed, mapping, &mut rng);
-                        counter.add(&outcome);
+                        counter.add(&run_outcome(race, revealed, mapping, &mut rng));
                     }
                     counter
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| ProbabilityCounter::new(entrants, laps))
-            })
-            .collect()
+        for counter in handles.into_iter().filter_map(|handle| handle.join().ok()) {
+            total.merge(&counter);
+        }
     });
-    let mut total = ProbabilityCounter::new(entrants, laps);
-    for counter in &counters {
-        total.merge(counter);
-    }
     Ok(total.table(race.entrant_ids()))
 }

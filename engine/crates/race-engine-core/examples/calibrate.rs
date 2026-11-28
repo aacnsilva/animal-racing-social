@@ -1,3 +1,11 @@
+#![expect(
+    clippy::print_stdout,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the calibration report averages small counts, truncates tick fractions and writes to stdout"
+)]
+
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -5,9 +13,21 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use race_engine_core::{
-    EntrantInput, EventKind, LoadedParams, PreparedRace, RaceInputs, ResultStatus, RevealedState,
-    Temperament, estimate_probabilities, fast_rng, plan_race, simulate, simulate_from,
+    EntrantInput, EntrantState, EventKind, LoadedParams, PreparedRace, RaceInputs, ResultStatus,
+    RevealedState, Temperament, estimate_probabilities, fast_rng, plan_race, simulate,
+    simulate_from,
 };
+
+fn win_counts(race: &PreparedRace, seed: [u8; 32], runs: u32) -> Vec<u32> {
+    let mut rng = fast_rng(seed);
+    let mut wins = vec![0u32; race.entrant_ids().len()];
+    for _ in 0..runs {
+        wins[simulate_from(race, None, &mut rng)
+            .expect("outcome")
+            .official[0]] += 1;
+    }
+    wins
+}
 
 fn scaled(field: &[EntrantInput], factor: f64) -> Vec<EntrantInput> {
     field
@@ -20,10 +40,6 @@ fn scaled(field: &[EntrantInput], factor: f64) -> Vec<EntrantInput> {
         .collect()
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "calibration report is written to stdout"
-)]
 fn plan_report(params: &LoadedParams) {
     println!("== plan (typical field of 8; slow = velocity x0.94, fast = x1.06)");
     for venue in support::venues() {
@@ -59,10 +75,6 @@ fn plan_report(params: &LoadedParams) {
     }
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "calibration report is written to stdout"
-)]
 fn field_report(params: &LoadedParams, runs: u32) {
     println!("== varied fields of 8: winners over {runs} runs");
     let venue_ids = [
@@ -86,15 +98,8 @@ fn field_report(params: &LoadedParams, runs: u32) {
         for species in support::species_for(&venue) {
             for seed in 1..=3u8 {
                 let field = support::varied_field(species, 8, seed);
-                let plan = plan_race(params, &venue, species, &venue.class, &field).expect("plan");
-                let race =
-                    PreparedRace::new(params, &venue, species, plan.laps, &field).expect("race");
-                let mut rng = fast_rng([seed.wrapping_add(77); 32]);
-                let mut wins = vec![0u32; field.len()];
-                for _ in 0..runs {
-                    let outcome = simulate_from(&race, None, &mut rng).expect("outcome");
-                    wins[outcome.official[0]] += 1;
-                }
+                let (plan, race) = support::planned_race(params, &venue, species, &field);
+                let wins = win_counts(&race, [seed.wrapping_add(77); 32], runs);
                 let favourite = support::favourite(species, &field);
                 let favourite_share = f64::from(wins[favourite]) / f64::from(runs);
                 favourite_total += favourite_share;
@@ -114,53 +119,27 @@ fn field_report(params: &LoadedParams, runs: u32) {
                     })
                     .collect();
                 println!(
-                    "{:<18} {:<8} seed {} laps {} fav {:.2} distinct {} | {}",
-                    venue_id,
-                    species,
-                    seed,
+                    "{venue_id:<18} {species:<8} seed {seed} laps {} fav {favourite_share:.2} distinct {distinct} | {}",
                     plan.laps,
-                    favourite_share,
-                    distinct,
                     shares.join(" ")
                 );
             }
         }
     }
-    println!(
-        "mean favourite win share {:.3}",
-        favourite_total / favourite_count
-    );
+    let mean = favourite_total / favourite_count;
+    println!("mean favourite win share {mean:.3}");
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "calibration report is written to stdout"
-)]
 fn temperament_report(params: &LoadedParams, runs: u32) {
     println!("== temperament balance (identical stats, 2 of each temperament)");
     for venue in support::venues() {
         for species in support::species_for(&venue) {
-            let base = support::typical_stats(species);
-            let field: Vec<EntrantInput> = (0..8u32)
-                .map(|index| EntrantInput {
-                    entrant_id: format!("e{}", index + 1),
-                    animal_id: format!("{index}"),
-                    lane: index + 1,
-                    temperament: support::TEMPERAMENTS[index as usize % 4],
-                    stats: base,
-                })
-                .collect();
-            let plan = plan_race(params, &venue, species, &venue.class, &field).expect("plan");
-            let race = PreparedRace::new(params, &venue, species, plan.laps, &field).expect("race");
-            let mut rng = fast_rng([9; 32]);
+            let field = support::uniform_field(species, |index| support::TEMPERAMENTS[index % 4]);
+            let (_, race) = support::planned_race(params, &venue, species, &field);
+            let lane_wins = win_counts(&race, [9; 32], runs);
             let mut wins: BTreeMap<&str, u32> = BTreeMap::new();
-            let mut lane_wins = [0u32; 8];
-            for _ in 0..runs {
-                let outcome = simulate_from(&race, None, &mut rng).expect("outcome");
-                *wins
-                    .entry(field[outcome.official[0]].temperament.key())
-                    .or_default() += 1;
-                lane_wins[outcome.official[0]] += 1;
+            for (index, count) in lane_wins.iter().enumerate().filter(|(_, c)| **c > 0) {
+                *wins.entry(field[index].temperament.key()).or_default() += count;
             }
             let shares: Vec<String> = wins
                 .iter()
@@ -172,22 +151,12 @@ fn temperament_report(params: &LoadedParams, runs: u32) {
                 .iter()
                 .map(|count| format!("{:.0}", 100.0 * f64::from(*count) / f64::from(runs)))
                 .collect();
-            println!(
-                "{:<18} {:<8} {} | lanes {}",
-                venue.id,
-                species,
-                shares.join(" "),
-                lanes.join(" ")
-            );
+            let (shares, lanes) = (shares.join(" "), lanes.join(" "));
+            println!("{:<18} {species:<8} {shares} | lanes {lanes}", venue.id);
         }
     }
 }
 
-#[expect(
-    clippy::print_stdout,
-    clippy::cast_precision_loss,
-    reason = "calibration report averages small counts and writes them to stdout"
-)]
 fn incident_report(params: &LoadedParams, races: u32) {
     println!("== full scripts: incidents, overtakes, stamina");
     let mut total_races = 0u32;
@@ -198,10 +167,7 @@ fn incident_report(params: &LoadedParams, races: u32) {
             let plan = plan_race(params, &venue, species, &venue.class, &field).expect("plan");
             let inputs = RaceInputs {
                 race_id: "1".into(),
-                engine_version: "1.5.0".into(),
-                species: species.into(),
-                laps: plan.laps,
-                entrants: field.clone(),
+                ..support::race_inputs(species, plan.laps, field)
             };
             let mut with_incident = 0;
             let mut incident_kinds: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -216,15 +182,13 @@ fn incident_report(params: &LoadedParams, races: u32) {
                 let mut seed_bytes = [0u8; 32];
                 seed_bytes[..4].copy_from_slice(&seed.to_le_bytes());
                 let sealed = simulate(params, &venue, &inputs, &seed_bytes).expect("simulate");
-                let script = &sealed.script;
+                let result = &sealed.script.result;
                 bytes += sealed.json.len();
-                if !script.result.incidents.is_empty() {
-                    with_incident += 1;
-                }
-                for incident in &script.result.incidents {
+                with_incident += u32::from(!result.incidents.is_empty());
+                for incident in &result.incidents {
                     *incident_kinds.entry(incident.kind.key()).or_default() += 1;
                 }
-                for tick in &script.ticks {
+                for tick in &sealed.script.ticks {
                     overtakes += tick
                         .events
                         .iter()
@@ -233,19 +197,17 @@ fn incident_report(params: &LoadedParams, races: u32) {
                     tired += tick
                         .entrants
                         .iter()
-                        .filter(|entrant| entrant.state == race_engine_core::EntrantState::Tired)
+                        .filter(|entrant| entrant.state == EntrantState::Tired)
                         .count();
                 }
-                let winner_id = &script.result.as_run[0];
-                let last_tick = script.ticks.last().expect("ticks");
+                let last_tick = sealed.script.ticks.last().expect("ticks");
                 let winner_state = last_tick
                     .entrants
                     .iter()
-                    .find(|entrant| &entrant.id == winner_id)
+                    .find(|entrant| entrant.id == result.as_run[0])
                     .expect("winner");
                 winner_stamina += winner_state.stamina_pct.0;
-                let finishers: Vec<i64> = script
-                    .result
+                let finishers: Vec<i64> = result
                     .entrants
                     .iter()
                     .filter_map(|entrant| entrant.finish_time_ms)
@@ -254,8 +216,7 @@ fn incident_report(params: &LoadedParams, races: u32) {
                 {
                     spread += (last - first) as f64 / 1000.0;
                 }
-                dnf += script
-                    .result
+                dnf += result
                     .entrants
                     .iter()
                     .filter(|entrant| entrant.result_status != ResultStatus::Finished)
@@ -263,34 +224,22 @@ fn incident_report(params: &LoadedParams, races: u32) {
             }
             total_races += races;
             clean_races += races - with_incident;
-            let elapsed = started.elapsed().as_secs_f64() * 1000.0 / f64::from(races);
+            let count = f64::from(races);
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0 / count;
+            let clean = 1.0 - f64::from(with_incident) / count;
+            let (overtakes, tired) = (overtakes as f64 / count, tired as f64 / count);
+            let (winner_stamina, spread) = (winner_stamina / count, spread / count);
+            let kilobytes = bytes as f64 / count / 1024.0;
             println!(
-                "{:<18} {:<8} laps {:>2} clean {:.2} incidents {:?} overtakes/race {:.0} tired-ticks/race {:.0} winner-stamina {:.0} spread {:.1}s dnf {} json {:.0}KB {:.1}ms",
-                venue.id,
-                species,
-                plan.laps,
-                1.0 - f64::from(with_incident) / f64::from(races),
-                incident_kinds,
-                overtakes as f64 / f64::from(races),
-                tired as f64 / f64::from(races),
-                winner_stamina / f64::from(races),
-                spread / f64::from(races),
-                dnf,
-                bytes as f64 / f64::from(races) / 1024.0,
-                elapsed
+                "{:<18} {species:<8} laps {:>2} clean {clean:.2} incidents {incident_kinds:?} overtakes/race {overtakes:.0} tired-ticks/race {tired:.0} winner-stamina {winner_stamina:.0} spread {spread:.1}s dnf {dnf} json {kilobytes:.0}KB {elapsed:.1}ms",
+                venue.id, plan.laps
             );
         }
     }
-    println!(
-        "overall clean share {:.3}",
-        f64::from(clean_races) / f64::from(total_races)
-    );
+    let clean_share = f64::from(clean_races) / f64::from(total_races);
+    println!("overall clean share {clean_share:.3}");
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "calibration report is written to stdout"
-)]
 fn stat_effects(params: &LoadedParams, runs: u32) {
     println!("== single stat advantage: win share of e1 boosted (others typical, 8 runners)");
     for venue_id in [
@@ -304,16 +253,7 @@ fn stat_effects(params: &LoadedParams, runs: u32) {
         for species in support::species_for(&venue) {
             let mut cells = Vec::new();
             for stat in ["velocity", "stamina", "acceleration", "consistency"] {
-                let base = support::typical_stats(species);
-                let mut field: Vec<EntrantInput> = (0..8u32)
-                    .map(|index| EntrantInput {
-                        entrant_id: format!("e{}", index + 1),
-                        animal_id: format!("{index}"),
-                        lane: index + 1,
-                        temperament: Temperament::Steady,
-                        stats: base,
-                    })
-                    .collect();
+                let mut field = support::uniform_field(species, |_| Temperament::Steady);
                 let stats = &mut field[3].stats;
                 match stat {
                     "velocity" => stats.velocity *= 1.05,
@@ -321,32 +261,15 @@ fn stat_effects(params: &LoadedParams, runs: u32) {
                     "acceleration" => stats.acceleration *= 1.3,
                     _ => stats.consistency = (stats.consistency + 0.15).min(1.0),
                 }
-                let plan = plan_race(params, &venue, species, &venue.class, &field).expect("plan");
-                let race =
-                    PreparedRace::new(params, &venue, species, plan.laps, &field).expect("race");
-                let mut rng = fast_rng([3; 32]);
-                let mut wins = 0;
-                for _ in 0..runs {
-                    let outcome = simulate_from(&race, None, &mut rng).expect("outcome");
-                    if outcome.official[0] == 3 {
-                        wins += 1;
-                    }
-                }
-                cells.push(format!(
-                    "{} {:.2}",
-                    &stat[..4],
-                    f64::from(wins) / f64::from(runs)
-                ));
+                let (_, race) = support::planned_race(params, &venue, species, &field);
+                let share = f64::from(win_counts(&race, [3; 32], runs)[3]) / f64::from(runs);
+                cells.push(format!("{} {share:.2}", &stat[..4]));
             }
-            println!("{:<18} {:<8} {}", venue_id, species, cells.join(" "));
+            println!("{venue_id:<18} {species:<8} {}", cells.join(" "));
         }
     }
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "calibration report is written to stdout"
-)]
 fn timing(params: &LoadedParams) {
     let venue = support::venue("v_jungle_marathon");
     let field = support::varied_field("GIRAFFE", 10, 7);
@@ -355,23 +278,14 @@ fn timing(params: &LoadedParams) {
     for (runs, threads) in [(2000u32, 1usize), (2000, 4), (5000, 4)] {
         let started = Instant::now();
         let table = estimate_probabilities(&race, None, runs, threads, [5; 32]).expect("estimate");
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "MC endurance 10 runners laps {} runs {} threads {}: {:.0} ms (mean finish tick {:.0})",
-            plan.laps,
-            runs,
-            threads,
-            started.elapsed().as_secs_f64() * 1000.0,
-            table.mean_finish_tick
+            "MC endurance 10 runners laps {} runs {runs} threads {threads}: {elapsed:.0} ms (mean finish tick {:.0})",
+            plan.laps, table.mean_finish_tick
         );
     }
 }
 
-#[expect(
-    clippy::print_stdout,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "calibration report truncates tick fractions and writes to stdout"
-)]
 fn live_report(params: &LoadedParams, runs: u32) {
     println!("== live calibration: predicted vs actual from revealed state ({runs} runs per tick)");
     let fractions = [0.05, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95];

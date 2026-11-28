@@ -32,17 +32,13 @@ pub fn venue_from_row(row: &tokio_postgres::Row) -> Res<Venue> {
         laps_range: [column_u32(row, "laps_min")?, column_u32(row, "laps_max")?],
         segments,
     };
-    venue.validate().map_err(|err| err.to_string())?;
+    venue.validate()?;
     Ok(venue)
 }
 
 pub const VENUE_COLUMNS: &str = "venue_id, version, name, race_class, surface, lanes, lap_length::float8 AS lap_length, laps_min, laps_max, segments";
 
 impl Catalog {
-    pub fn new() -> Catalog {
-        Catalog::default()
-    }
-
     pub async fn venue(&self, client: &Client, venue_id: &str, version: u32) -> Res<Venue> {
         let key = (venue_id.to_string(), version);
         if let Some(venue) = self
@@ -70,12 +66,12 @@ impl Catalog {
     }
 
     pub async fn params(&self, client: &Client, engine_version: &str) -> Res<Arc<LoadedParams>> {
-        if let Some(params) = self
+        let cached = self
             .params
             .lock()
             .ok()
-            .and_then(|cache| cache.get(engine_version).cloned())
-        {
+            .and_then(|cache| cache.get(engine_version).cloned());
+        if let Some(params) = cached {
             return Ok(params);
         }
         let row = client
@@ -100,17 +96,29 @@ impl Catalog {
         Ok(params)
     }
 
-    pub async fn active_engine_version(&self, client: &Client) -> Res<String> {
-        let row = client
-            .query_opt(
-                "SELECT engine_version FROM racing.engine_versions WHERE is_active",
-                &[],
-            )
-            .await
-            .context("load active engine version")?;
-        Ok(row.map_or_else(
-            || race_engine_core::ENGINE_VERSION.to_string(),
-            |row| row.get::<_, String>(0),
-        ))
+    pub async fn load(
+        &self,
+        client: &Client,
+        engine_version: Option<&str>,
+        venue_id: &str,
+        venue_version: u32,
+    ) -> Res<(String, Venue, Arc<LoadedParams>)> {
+        let version = match engine_version.filter(|version| !version.is_empty()) {
+            Some(version) => version.to_string(),
+            None => client
+                .query_opt(
+                    "SELECT engine_version FROM racing.engine_versions WHERE is_active",
+                    &[],
+                )
+                .await
+                .context("load active engine version")?
+                .map_or_else(
+                    || race_engine_core::ENGINE_VERSION.to_string(),
+                    |row| row.get(0),
+                ),
+        };
+        let venue = self.venue(client, venue_id, venue_version).await?;
+        let params = self.params(client, &version).await?;
+        Ok((version, venue, params))
     }
 }

@@ -180,10 +180,6 @@ impl LoadedParams {
         })
     }
 
-    pub fn version(&self) -> &str {
-        &self.params.version
-    }
-
     pub fn value(&self) -> serde_json::Value {
         serde_json::from_str(&self.canonical_json).unwrap_or(serde_json::Value::Null)
     }
@@ -236,87 +232,80 @@ fn require_keys(
     keys: &[&str],
     context: &str,
 ) -> Result<(), EngineError> {
-    for key in keys {
-        match map.get(*key) {
-            Some(value) if value.is_finite() && *value > 0.0 => {}
-            _ => {
-                return Err(EngineError::InvalidParams(format!(
-                    "{context}.{key} missing or not positive"
-                )));
-            }
-        }
+    match keys.iter().find(|key| {
+        !map.get(**key)
+            .is_some_and(|value| value.is_finite() && *value > 0.0)
+    }) {
+        Some(key) => Err(EngineError::InvalidParams(format!(
+            "{context}.{key} missing or not positive"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn validate_habitats(params: &EngineParams) -> Result<(), EngineError> {
-    for name in HABITATS {
-        match params.habitats.get(name) {
-            Some(surfaces) if !surfaces.is_empty() => {}
-            _ => {
-                return Err(EngineError::InvalidParams(format!(
-                    "habitats.{name} missing or empty"
-                )));
-            }
-        }
+    if let Some(name) = HABITATS
+        .iter()
+        .find(|name| params.habitats.get(**name).is_none_or(Vec::is_empty))
+    {
+        bail!(InvalidParams, "habitats.{name} missing or empty");
     }
     let mut habitat_surfaces = BTreeMap::new();
     for (habitat, surfaces) in &params.habitats {
         for surface in surfaces {
             if !params.surfaces.contains_key(surface) {
-                return Err(EngineError::InvalidParams(format!(
+                bail!(
+                    InvalidParams,
                     "habitats.{habitat} lists unknown surface {surface}"
-                )));
+                );
             }
             if habitat_surfaces
                 .insert(surface.as_str(), habitat.as_str())
                 .is_some()
             {
-                return Err(EngineError::InvalidParams(format!(
+                bail!(
+                    InvalidParams,
                     "surface {surface} belongs to more than one habitat"
-                )));
+                );
             }
         }
     }
-    for name in params.surfaces.keys() {
-        if !habitat_surfaces.contains_key(name.as_str()) {
-            return Err(EngineError::InvalidParams(format!(
-                "surfaces.{name} belongs to no habitat"
-            )));
-        }
+    match params
+        .surfaces
+        .keys()
+        .find(|name| !habitat_surfaces.contains_key(name.as_str()))
+    {
+        Some(name) => Err(EngineError::InvalidParams(format!(
+            "surfaces.{name} belongs to no habitat"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn validate(params: &EngineParams) -> Result<(), EngineError> {
     if params.tick_ms == 0 {
-        return Err(EngineError::InvalidParams("tickMs must be positive".into()));
+        bail!(InvalidParams, "tickMs must be positive");
     }
     if params.max_ticks < 10 {
-        return Err(EngineError::InvalidParams("maxTicks too small".into()));
+        bail!(InvalidParams, "maxTicks too small");
     }
     if params.noise.pace_update_ticks == 0 || params.stamina.replan_ticks == 0 {
-        return Err(EngineError::InvalidParams(
-            "noise.paceUpdateTicks must be positive".into(),
-        ));
+        bail!(InvalidParams, "noise.paceUpdateTicks must be positive");
     }
     if params.incidents.stumble_ticks_min == 0
         || params.incidents.stumble_ticks_max < params.incidents.stumble_ticks_min
     {
-        return Err(EngineError::InvalidParams(
-            "incidents.stumbleTicks range invalid".into(),
-        ));
+        bail!(InvalidParams, "incidents.stumbleTicks range invalid");
     }
-    for name in TEMPERAMENTS {
-        if !params.temperaments.contains_key(name) {
-            return Err(EngineError::InvalidParams(format!(
-                "temperaments.{name} missing"
-            )));
-        }
+    if let Some(name) = TEMPERAMENTS
+        .iter()
+        .find(|name| !params.temperaments.contains_key(**name))
+    {
+        bail!(InvalidParams, "temperaments.{name} missing");
     }
     validate_habitats(params)?;
     if params.species.is_empty() {
-        return Err(EngineError::InvalidParams("species missing".into()));
+        bail!(InvalidParams, "species missing");
     }
     for (name, species) in &params.species {
         let context = format!("species.{name}");
@@ -332,35 +321,32 @@ fn validate(params: &EngineParams) -> Result<(), EngineError> {
             .iter()
             .map(String::as_str)
             .collect();
-        require_keys(
-            &species.surface_affinity,
-            &surfaces,
-            &format!("{context}.surfaceAffinity"),
-        )?;
-        require_keys(
-            &species.segment_affinity,
-            &SEGMENT_KINDS,
-            &format!("{context}.segmentAffinity"),
-        )?;
-        require_keys(
-            &species.surface_stamina_drain,
-            &surfaces,
-            &format!("{context}.surfaceStaminaDrain"),
-        )?;
-        require_keys(
-            &species.surface_stumble,
-            &surfaces,
-            &format!("{context}.surfaceStumble"),
-        )?;
-        require_keys(
-            &species.segment_stumble,
-            &SEGMENT_KINDS,
-            &format!("{context}.segmentStumble"),
-        )?;
+        for (map, keys, field) in [
+            (&species.surface_affinity, &surfaces[..], "surfaceAffinity"),
+            (
+                &species.segment_affinity,
+                &SEGMENT_KINDS[..],
+                "segmentAffinity",
+            ),
+            (
+                &species.surface_stamina_drain,
+                &surfaces[..],
+                "surfaceStaminaDrain",
+            ),
+            (&species.surface_stumble, &surfaces[..], "surfaceStumble"),
+            (
+                &species.segment_stumble,
+                &SEGMENT_KINDS[..],
+                "segmentStumble",
+            ),
+        ] {
+            require_keys(map, keys, &format!("{context}.{field}"))?;
+        }
         if species.reference_velocity <= 0.0 || species.lateral_grip <= 0.0 {
-            return Err(EngineError::InvalidParams(format!(
+            bail!(
+                InvalidParams,
                 "{context} referenceVelocity/lateralGrip must be positive"
-            )));
+            );
         }
     }
     Ok(())

@@ -1,15 +1,4 @@
-import type {
-  BetLeg,
-  BetSelection,
-  Entrant,
-  Habitat,
-  Market,
-  PricePolicy,
-  RaceClass,
-  RaceStatus,
-  Species,
-  Stats,
-} from './types';
+import type { BetLeg, BetSelection, Entrant, Habitat, Market, PricePolicy, RaceClass, Species, Stats } from './types';
 
 const pointsFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
@@ -102,16 +91,6 @@ export const CLASS_LABEL: Record<RaceClass, string> = {
   ENDURANCE: 'Endurance',
 };
 
-export const STATUS_LABEL: Record<RaceStatus, string> = {
-  SCHEDULED: 'Scheduled',
-  OPEN: 'Open',
-  LOCKED: 'Locked',
-  LIVE: 'Live',
-  FINISHED: 'Finished',
-  SETTLED: 'Settled',
-  CANCELLED: 'Cancelled',
-};
-
 export const SPECIES_HABITAT: Record<Species, Habitat> = {
   HORSE: 'TERRAIN',
   GIRAFFE: 'TERRAIN',
@@ -152,13 +131,9 @@ export function marketLabelOf(market: Pick<Market, 'type' | 'params'>): string {
   return marketLabel(market.type, market.params);
 }
 
-export function entrantName(entrants: Entrant[] | undefined, entrantId: string): string {
+function entrantName(entrants: Entrant[] | undefined, entrantId: string): string {
   const entrant = entrants?.find((e) => e.entrantId === entrantId);
   return entrant ? entrant.animal.name : entrantId;
-}
-
-export function laneOf(entrants: Entrant[] | undefined, entrantId: string): number | null {
-  return entrants?.find((e) => e.entrantId === entrantId)?.lane ?? null;
 }
 
 export function selectionLabel(selection: BetSelection, entrants?: Entrant[]): string {

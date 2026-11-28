@@ -1,7 +1,7 @@
 import { env } from '../../lib/config.ts';
 import { pkceChallenge, randomToken, seal, sha256, signJwt, unseal } from '../../lib/crypto.ts';
 import { many, one, tx, type Queryable } from '../../lib/db.ts';
-import { ApiError, isRecord, noContent, redirect, serializeCookie, v, type Router } from '../../lib/http.ts';
+import { ApiError, found, isRecord, noContent, redirect, serializeCookie, v, type Router } from '../../lib/http.ts';
 import { newId, newUserId, shardOf } from '../../lib/ids.ts';
 import { walletApi } from '../../lib/internal.ts';
 import { errorFields, log } from '../../lib/log.ts';
@@ -57,9 +57,8 @@ export function providers(): Provider[] {
 }
 
 function provider(id: string | undefined): Provider {
-  const found = providers().find((p) => p.id === id);
-  if (!found) throw new ApiError(404, 'NOT_FOUND', 'Unknown or disabled provider');
-  return found;
+  const match = providers().find((p) => p.id === id);
+  return found(match, 'Unknown or disabled provider');
 }
 
 const ACCESS_TTL = 900;
@@ -105,14 +104,8 @@ export async function userWithProviders(db: Queryable, userId: string) {
     [userId],
   );
   const podiums = await podiumsFor(db, userId);
-  return {
-    ...userJson(
-      user,
-      identities.map((row) => row.provider),
-    ),
-    frame: await frameFor(db, userId),
-    podiums,
-  };
+  const providerIds = identities.map((row) => row.provider);
+  return { ...userJson(user, providerIds), frame: await frameFor(db, userId), podiums };
 }
 
 type Profile = { subject: string; name: string; email: string | null; avatarUrl: string | null };
@@ -176,21 +169,13 @@ async function fetchProfile(p: Provider, code: string, verifier: string): Promis
   });
   if (!profileResponse.ok) throw new Error(`userinfo failed: ${profileResponse.status}`);
   const profile = fieldsOf(await profileResponse.json());
-  const name = text(profile.name);
   const email = text(profile.email);
-  if (p.id === 'google') {
-    return {
-      subject: String(profile.sub),
-      name: name || email || 'Racer',
-      email: email ?? null,
-      avatarUrl: text(profile.picture) ?? null,
-    };
-  }
+  const google = p.id === 'google';
   return {
-    subject: String(profile.id),
-    name: name || text(profile.login) || 'Racer',
+    subject: String(google ? profile.sub : profile.id),
+    name: text(profile.name) || (google ? email : text(profile.login)) || 'Racer',
     email: email ?? null,
-    avatarUrl: text(profile.avatar_url) ?? null,
+    avatarUrl: text(google ? profile.picture : profile.avatar_url) ?? null,
   };
 }
 
@@ -253,30 +238,20 @@ export function authRoutes(router: Router, deps: Deps): void {
         'SELECT user_id FROM identity.user_identities WHERE provider = $1 AND provider_subject = $2',
         [p.id, profile.subject],
       );
-      let userId: string;
-      if (stored.linkUserId) {
-        if (existing && existing.user_id !== stored.linkUserId) return { error: 'PROVIDER_ALREADY_LINKED' };
-        userId = stored.linkUserId;
-        if (!existing) {
-          await client.query(
-            'INSERT INTO identity.user_identities (provider, provider_subject, user_id, email) VALUES ($1, $2, $3, $4)',
-            [p.id, profile.subject, userId, profile.email],
-          );
-        }
-      } else if (existing) {
-        userId = existing.user_id;
-      } else {
-        userId = newUserId();
+      if (stored.linkUserId && existing && existing.user_id !== stored.linkUserId)
+        return { error: 'PROVIDER_ALREADY_LINKED' };
+      const userId: string = stored.linkUserId || existing?.user_id || newUserId();
+      if (!stored.linkUserId && !existing)
         await client.query('INSERT INTO identity.users (user_id, display_name, avatar_url) VALUES ($1, $2, $3)', [
           userId,
           profile.name.slice(0, 40),
           profile.avatarUrl,
         ]);
+      if (!existing)
         await client.query(
           'INSERT INTO identity.user_identities (provider, provider_subject, user_id, email) VALUES ($1, $2, $3, $4)',
           [p.id, profile.subject, userId, profile.email],
         );
-      }
       if (isBootstrapAdmin(p.id, profile.subject))
         await client.query(`UPDATE identity.users SET role = 'ADMIN' WHERE user_id = $1`, [userId]);
       const user = await one(client, 'SELECT banned_at FROM identity.users WHERE user_id = $1', [userId]);

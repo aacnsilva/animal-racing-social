@@ -22,31 +22,31 @@ impl std::fmt::Debug for Keyring {
 
 impl Keyring {
     pub fn parse(keys: &str, current: &str) -> Res<Keyring> {
-        let mut parsed = Vec::new();
-        for entry in keys
+        let keys = keys
             .split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
-        {
-            let (id, hex_key) = entry
-                .split_once(':')
-                .context("SCRIPT_KEYS entries must be id:hex")?;
-            let bytes = hex::decode(hex_key.trim()).context("SCRIPT_KEYS key is not hex")?;
-            let key: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| format!("key {id} must be 32 bytes (64 hex chars)"))?;
-            parsed.push((id.trim().to_string(), key));
-        }
-        if parsed.is_empty() {
+            .map(|entry| {
+                let (id, hex_key) = entry
+                    .split_once(':')
+                    .context("SCRIPT_KEYS entries must be id:hex")?;
+                let bytes = hex::decode(hex_key.trim()).context("SCRIPT_KEYS key is not hex")?;
+                let key: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| format!("key {id} must be 32 bytes (64 hex chars)"))?;
+                Ok((id.trim().to_string(), key))
+            })
+            .collect::<Res<Vec<_>>>()?;
+        if keys.is_empty() {
             return Err("SCRIPT_KEYS has no keys".into());
         }
-        if !parsed.iter().any(|(id, _)| id == current) {
+        if !keys.iter().any(|(id, _)| id == current) {
             return Err(format!(
                 "SCRIPT_KEY_ID {current} not present in SCRIPT_KEYS"
             ));
         }
         Ok(Keyring {
-            keys: parsed,
+            keys,
             current: current.to_string(),
         })
     }
@@ -61,51 +61,41 @@ impl Keyring {
         &self.current
     }
 
-    fn key(&self, id: &str) -> Res<&[u8; 32]> {
-        self.keys
+    fn cipher(&self, id: &str) -> Res<Aes256Gcm> {
+        let (_, key) = self
+            .keys
             .iter()
             .find(|(key_id, _)| key_id == id)
-            .map(|(_, key)| key)
-            .context(&format!("unknown key id {id}"))
+            .context(&format!("unknown key id {id}"))?;
+        Aes256Gcm::new_from_slice(key).map_err(|_| "invalid key length".to_string())
     }
 
     pub fn seal(&self, aad: &str, plaintext: &[u8]) -> Res<Vec<u8>> {
-        let key = self.key(&self.current)?;
-        let cipher =
-            Aes256Gcm::new_from_slice(key).map_err(|_| "invalid key length".to_string())?;
+        let cipher = self.cipher(&self.current)?;
         let nonce_bytes: [u8; 12] = crate::ids::random_bytes();
         let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| "invalid nonce".to_string())?;
+        let payload = Payload {
+            msg: plaintext,
+            aad: aad.as_bytes(),
+        };
         let ciphertext = cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext,
-                    aad: aad.as_bytes(),
-                },
-            )
+            .encrypt(&nonce, payload)
             .map_err(|_| "encryption failed".to_string())?;
-        let mut sealed = Vec::with_capacity(12 + ciphertext.len());
-        sealed.extend_from_slice(&nonce_bytes);
-        sealed.extend_from_slice(&ciphertext);
-        Ok(sealed)
+        Ok([&nonce_bytes[..], &ciphertext].concat())
     }
 
     pub fn open(&self, key_id: &str, aad: &str, sealed: &[u8]) -> Res<Vec<u8>> {
         if sealed.len() < 12 + 16 {
             return Err("sealed blob too short".into());
         }
-        let key = self.key(key_id)?;
-        let cipher =
-            Aes256Gcm::new_from_slice(key).map_err(|_| "invalid key length".to_string())?;
+        let cipher = self.cipher(key_id)?;
         let nonce = Nonce::try_from(&sealed[..12]).map_err(|_| "invalid nonce".to_string())?;
+        let payload = Payload {
+            msg: &sealed[12..],
+            aad: aad.as_bytes(),
+        };
         cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: &sealed[12..],
-                    aad: aad.as_bytes(),
-                },
-            )
+            .decrypt(&nonce, payload)
             .map_err(|_| format!("decryption failed (key {key_id})"))
     }
 }

@@ -1,6 +1,6 @@
 import { many, one, tx } from '../../lib/db.ts';
 import { entrantKey } from '../../lib/ids.ts';
-import { payload, runConsumer, Topics } from '../../lib/kafka.ts';
+import { payload, Topics } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import { instruments } from '../../lib/instruments.ts';
@@ -24,6 +24,16 @@ type OpenLeg = {
   season_id: string;
 };
 
+export function recordSettled(betType: 'SINGLE' | 'COMBO', outcome: string, payout: number, finishedAt?: Date | null) {
+  if (finishedAt)
+    instruments.settlementLag().record(Math.max(0, (Date.now() - finishedAt.getTime()) / 1000), {
+      bet_type: betType,
+      outcome,
+    });
+  if (payout > 0)
+    instruments.pointsReturned().add(payout, { bet_type: betType, kind: outcome === 'VOID' ? 'refund' : 'payout' });
+}
+
 async function settleMarket(
   runtime: Runtime,
   marketId: string,
@@ -34,7 +44,6 @@ async function settleMarket(
     'SELECT r.finished_at FROM market.markets m JOIN racing.races r USING (race_id) WHERE m.market_id = $1',
     [marketId],
   );
-  const finishedAt: Date | null = race?.finished_at ?? null;
   activeSpan()?.setAttribute('ars.flow', 'settlement');
   const legs = await many<OpenLeg>(
     runtime.pool,
@@ -58,13 +67,7 @@ async function settleMarket(
           'betting',
           Topics.betEvents,
           leg.bet_id,
-          payload('legSettled', {
-            betId: leg.bet_id,
-            legNo: leg.leg_no,
-            marketId,
-            outcome,
-            userId: leg.user_id,
-          }),
+          payload('legSettled', { betId: leg.bet_id, legNo: leg.leg_no, marketId, outcome, userId: leg.user_id }),
         );
         return;
       }
@@ -89,15 +92,7 @@ async function settleMarket(
           betType: 'SINGLE',
         }),
       );
-      if (finishedAt)
-        instruments.settlementLag().record(Math.max(0, (Date.now() - finishedAt.getTime()) / 1000), {
-          bet_type: 'SINGLE',
-          outcome: result.status,
-        });
-      if (result.payout > 0)
-        instruments
-          .pointsReturned()
-          .add(result.payout, { bet_type: 'SINGLE', kind: result.status === 'VOID' ? 'refund' : 'payout' });
+      recordSettled('SINGLE', result.status, result.payout, race?.finished_at);
       settled++;
     });
   }
@@ -118,42 +113,29 @@ export async function start(): Promise<void> {
       return [{ value: rows[0].n }];
     },
   );
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'settlement',
-      topics: [Topics.marketEvents],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: async (envelope) => {
-        const event = envelope.payload;
-        if (event?.$case === 'marketResulted') {
-          const market = await one(
-            runtime.pool,
-            'SELECT type, params, result FROM market.markets WHERE market_id = $1',
-            [event.value.marketId],
-          );
-          if (!market) return;
-          const winning: string[] = market.result?.winningEntrants ?? [];
-          const marketType: MarketType = market.type;
-          const order: string[] = event.value.order.length ? event.value.order : winning;
-          await settleMarket(runtime, event.value.marketId, (leg) =>
-            legWins(
-              marketType,
-              {
-                entrantId: leg.entrant_id === null ? null : entrantKey(leg.entrant_id),
-                order: (leg.tricast_order ?? []).map(entrantKey),
-              },
-              winning,
-              order,
-            )
-              ? 'WON'
-              : 'LOST',
-          );
-        } else if (event?.$case === 'marketVoided') {
-          await settleMarket(runtime, event.value.marketId, () => 'VOID');
-        }
-      },
-    }),
-  );
+  await runtime.consume('settlement', [Topics.marketEvents], {
+    marketResulted: async (resulted) => {
+      const market = await one(runtime.pool, 'SELECT type, params, result FROM market.markets WHERE market_id = $1', [
+        resulted.marketId,
+      ]);
+      if (!market) return;
+      const winning: string[] = market.result?.winningEntrants ?? [];
+      const marketType: MarketType = market.type;
+      const order: string[] = resulted.order.length ? resulted.order : winning;
+      await settleMarket(runtime, resulted.marketId, (leg) =>
+        legWins(
+          marketType,
+          {
+            entrantId: leg.entrant_id === null ? null : entrantKey(leg.entrant_id),
+            order: (leg.tricast_order ?? []).map(entrantKey),
+          },
+          winning,
+          order,
+        )
+          ? 'WON'
+          : 'LOST',
+      );
+    },
+    marketVoided: (voided) => settleMarket(runtime, voided.marketId, () => 'VOID'),
+  });
 }

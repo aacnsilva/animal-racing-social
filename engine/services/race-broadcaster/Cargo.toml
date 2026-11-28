@@ -9,7 +9,6 @@ publish.workspace = true
 ars-infra.workspace = true
 ars-proto.workspace = true
 race-engine-core.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 tokio.workspace = true

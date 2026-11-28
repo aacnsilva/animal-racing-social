@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use ars_infra::convert::{ENTRANT_COLUMNS, entrant_from_row};
+use ars_infra::convert::{ENTRANT_COLUMNS, entrant_from_row, race_entrant_rows};
 use ars_infra::{Context, Res};
 
+use crate::Shared;
 use crate::pricing::MarketKind;
 use crate::registry::{Market, MarketStatus, RaceInfo, Registry};
-use crate::state::Shared;
 
 pub async fn load_race(app: &Shared, race_id: i64) -> Res<Option<RaceInfo>> {
     let conn = app.db.acquire().await?;
@@ -19,10 +19,8 @@ pub async fn load_race(app: &Shared, race_id: i64) -> Res<Option<RaceInfo>> {
     else {
         return Ok(None);
     };
-    let entrants = conn
-        .query(&format!("SELECT {ENTRANT_COLUMNS} FROM racing.race_entrants WHERE race_id = $1 ORDER BY entrant_id"), &[&race_id])
-        .await
-        .context("load entrants")?
+    let entrants = race_entrant_rows(&conn, race_id)
+        .await?
         .iter()
         .map(entrant_from_row)
         .collect::<Res<Vec<_>>>()?;
@@ -38,9 +36,8 @@ pub async fn load_race(app: &Shared, race_id: i64) -> Res<Option<RaceInfo>> {
 }
 
 async fn cached_price_versions(app: &Shared, market_ids: &[i64]) -> Res<HashMap<i64, u32>> {
-    let mut cached_versions: HashMap<i64, u32> = HashMap::new();
     if market_ids.is_empty() {
-        return Ok(cached_versions);
+        return Ok(HashMap::new());
     }
     let mut pipe = redis::pipe();
     for market_id in market_ids {
@@ -51,12 +48,11 @@ async fn cached_price_versions(app: &Shared, market_ids: &[i64]) -> Res<HashMap<
         .query_async(&mut redis)
         .await
         .context("load cached price versions")?;
-    for (market_id, version) in market_ids.iter().zip(versions) {
-        if let Some(version) = version {
-            cached_versions.insert(*market_id, version);
-        }
-    }
-    Ok(cached_versions)
+    Ok(market_ids
+        .iter()
+        .zip(versions)
+        .filter_map(|(market_id, version)| Some((*market_id, version?)))
+        .collect())
 }
 
 fn register_markets(
@@ -71,12 +67,8 @@ fn register_markets(
         let kind_text: String = row.get(2);
         let params: serde_json::Value = row.get(3);
         let status: String = row.get(4);
-        let kind = match MarketKind::from_json(&kind_text, &params) {
-            Ok(kind) => kind,
-            Err(err) => {
-                tracing::warn!(marketId = %market_id, "market {market_id}: {err}");
-                continue;
-            }
+        let Some(kind) = MarketKind::for_market(market_id, &kind_text, &params) else {
+            continue;
         };
         registry.markets.insert(
             market_id,
@@ -149,10 +141,7 @@ pub async fn rebuild(app: &Shared) -> Res<()> {
     }
     drop(conn);
     let cached_versions = cached_price_versions(app, &market_ids).await?;
-    let mut registry = app
-        .registry
-        .lock()
-        .map_err(|_| "registry poisoned".to_string())?;
+    let mut registry = app.registry()?;
     for row in &races {
         let race_id: i64 = row.get(0);
         let (Ok(venue_version), Ok(laps)) = (

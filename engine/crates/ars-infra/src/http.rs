@@ -1,45 +1,36 @@
+use std::fmt::Display;
 use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{MatchedPath, Request};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use opentelemetry::propagation::{Extractor, TextMapPropagator};
+use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry_http::HeaderExtractor;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tracing::Instrument;
 use tracing::field::Empty;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::{Context, Res};
+use crate::Context;
 
-pub async fn serve(port: u16, router: Router) -> Res<()> {
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .context("bind http port")?;
-    tracing::info!(port, "http listening on :{port}");
-    axum::serve(
-        listener,
-        router.route_layer(axum::middleware::from_fn(trace_internal)),
-    )
-    .await
-    .context("http server")
-}
-
-struct HeaderReader<'a>(&'a HeaderMap);
-
-impl Extractor for HeaderReader<'_> {
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).and_then(|value| value.to_str().ok())
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        self.0.keys().map(axum::http::HeaderName::as_str).collect()
-    }
-}
-
-pub fn extract_context(headers: &HeaderMap) -> opentelemetry::Context {
-    TraceContextPropagator::new().extract(&HeaderReader(headers))
+pub fn spawn(port: u16, router: Router) {
+    tokio::spawn(async move {
+        let served = async {
+            let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+                .await
+                .context("bind http port")?;
+            tracing::info!(port, "http listening on :{port}");
+            let router = router.route_layer(axum::middleware::from_fn(trace_internal));
+            axum::serve(listener, router).await.context("http server")
+        };
+        if let Err(err) = served.await {
+            tracing::error!("{err}");
+            crate::telemetry::exit(1).await;
+        }
+    });
 }
 
 async fn trace_internal(request: Request, next: Next) -> Response {
@@ -63,7 +54,8 @@ async fn trace_internal(request: Request, next: Next) -> Response {
         "ars.flow" = Empty,
         "race_class" = Empty,
     );
-    crate::telemetry::set_parent(&span, extract_context(request.headers()));
+    let parent = TraceContextPropagator::new().extract(&HeaderExtractor(request.headers()));
+    let _ = span.set_parent(parent);
     let started = Instant::now();
     let response = next.run(request).instrument(span.clone()).await;
     let status = response.status().as_u16();
@@ -75,32 +67,44 @@ async fn trace_internal(request: Request, next: Next) -> Response {
     response
 }
 
-pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "code": code, "message": message.into() })),
-    )
-        .into_response()
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
 }
 
-pub fn bad_request(message: impl Into<String>) -> Response {
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({ "code": self.code, "message": self.message });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+pub type Reply = Result<Response, ApiError>;
+
+pub fn error(status: StatusCode, code: &'static str, message: impl Display) -> ApiError {
+    ApiError {
+        status,
+        code,
+        message: message.to_string(),
+    }
+}
+
+pub fn bad_request(message: impl Display) -> ApiError {
     error(StatusCode::BAD_REQUEST, "VALIDATION_FAILED", message)
 }
 
-pub fn not_found(message: impl Into<String>) -> Response {
-    error(StatusCode::NOT_FOUND, "NOT_FOUND", message)
-}
-
-pub fn internal(message: impl Into<String>) -> Response {
+pub fn internal(message: impl Display) -> ApiError {
     error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", message)
 }
 
-pub fn classify(message: String) -> Response {
+pub fn classify(message: String) -> ApiError {
     if message.contains("NOT_FOUND") {
-        not_found(message)
-    } else if message.contains("invalid")
-        || message.contains("UNSUPPORTED")
-        || message.contains("unknown")
+        error(StatusCode::NOT_FOUND, "NOT_FOUND", message)
+    } else if ["invalid", "UNSUPPORTED", "unknown"]
+        .iter()
+        .any(|word| message.contains(word))
     {
         bad_request(message)
     } else {

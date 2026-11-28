@@ -23,7 +23,7 @@ export type Body = {
 };
 
 export const PAD_TIME = 1.7;
-export const PAD_MULT = 1.32;
+const PAD_MULT = 1.32;
 export const STEP = 1 / 120;
 
 export function createBody(track: Track, s: number, lat: number): Body {
@@ -56,7 +56,7 @@ function angleDelta(a: number, b: number): number {
   return d;
 }
 
-export function topSpeed(body: Body, stats: AnimalStats): number {
+function topSpeed(body: Body, stats: AnimalStats): number {
   let top = stats.top;
   if (body.offroad) top *= stats.offroad;
   if (body.boosting) top *= stats.boost;

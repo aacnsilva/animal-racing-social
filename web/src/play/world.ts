@@ -6,12 +6,10 @@ import { buildLandVenue, type LandVenue } from '../race/terrain';
 import { buildWaterVenue, waterTheme } from '../race/water';
 import { ROAD_HALF, type Pose, type Track } from './tracks';
 
-export type PadSpot = { s: number; lat: number; x: number; z: number };
-export type TreatSpot = { s: number; lat: number; x: number; z: number; mesh: THREE.Group; readyAt: number };
+type PadSpot = { x: number; z: number };
+type TreatSpot = { x: number; z: number; mesh: THREE.Group; readyAt: number };
 
 export type World = {
-  sun: THREE.DirectionalLight;
-  aquatic: boolean;
   pads: PadSpot[];
   treats: TreatSpot[];
   soak: (object: THREE.Object3D) => void;
@@ -276,15 +274,14 @@ export function buildWorld(scene: THREE.Scene, track: Track, atmosphere: Atmosph
   );
   const padGeometry = keep(new THREE.PlaneGeometry(5, 9));
   const pads: PadSpot[] = track.def.pads.map(([at, lat]) => {
-    const s = at * track.length;
-    track.pose(s, lat, pose);
+    track.pose(at * track.length, lat, pose);
     for (const material of [padBase, padGlow]) {
       const mesh = add(new THREE.Mesh(padGeometry, material));
       mesh.rotation.set(-Math.PI / 2, pose.heading + Math.PI, 0, 'YXZ');
       mesh.position.set(pose.x, material === padBase ? 0.09 : 0.11, pose.z);
       mesh.renderOrder = 2;
     }
-    return { s, lat, x: pose.x, z: pose.z };
+    return { x: pose.x, z: pose.z };
   });
   animated.push((time) => {
     chevron.offset.y = (time * 1.6) % 1;
@@ -304,14 +301,13 @@ export function buildWorld(scene: THREE.Scene, track: Track, atmosphere: Atmosph
   const haloGeometry = keep(new THREE.TorusGeometry(1.15, 0.05, 8, 40));
   const haloMaterial = keep(new THREE.MeshBasicMaterial({ color: new THREE.Color('#fff0a8').multiplyScalar(2.2) }));
   const treats: TreatSpot[] = track.def.treats.map(([at, lat]) => {
-    const s = at * track.length;
-    track.pose(s, lat, pose);
+    track.pose(at * track.length, lat, pose);
     const mesh = add(new THREE.Group());
     mesh.position.set(pose.x, 1.6, pose.z);
     const gem = new THREE.Mesh(treatGeometry, treatMaterial);
     gem.castShadow = true;
     mesh.add(gem, new THREE.Mesh(haloGeometry, haloMaterial));
-    return { s, lat, x: pose.x, z: pose.z, mesh, readyAt: 0 };
+    return { x: pose.x, z: pose.z, mesh, readyAt: 0 };
   });
   animated.push((time) => {
     treats.forEach((treat, index) => {
@@ -322,8 +318,6 @@ export function buildWorld(scene: THREE.Scene, track: Track, atmosphere: Atmosph
   });
 
   return {
-    sun,
-    aquatic: theme !== null,
     pads,
     treats,
     soak: (object) => {

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { fbm2, loft, noise2, type Ring } from './kit';
+import { bufferGeometry, extendShader, fbm2, loft, noise2, paint, type Ring } from './kit';
 
 function plain(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
   for (const name of Object.keys(geometry.attributes)) {
@@ -13,23 +13,6 @@ function plain(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
     );
   }
   return geometry.index ? geometry.toNonIndexed() : geometry;
-}
-
-function tint(geometry: THREE.BufferGeometry, paint: (out: THREE.Color, p: THREE.Vector3, n: THREE.Vector3) => void) {
-  const position = geometry.getAttribute('position');
-  const normal = geometry.getAttribute('normal');
-  const colors = new Float32Array(position.count * 3);
-  const color = new THREE.Color();
-  const p = new THREE.Vector3();
-  const n = new THREE.Vector3();
-  for (let i = 0; i < position.count; i += 1) {
-    p.fromBufferAttribute(position, i);
-    n.fromBufferAttribute(normal, i);
-    paint(color, p, n);
-    colors.set([color.r, color.g, color.b], i * 3);
-  }
-  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  return geometry;
 }
 
 function blob(radius: number, detail: number, seed: number, squash: number, lump: number): THREE.BufferGeometry {
@@ -56,17 +39,23 @@ function blob(radius: number, detail: number, seed: number, squash: number, lump
 const lerpColor = (a: THREE.Color, b: THREE.Color, t: number, out: THREE.Color) =>
   out.copy(a).lerp(b, Math.max(0, Math.min(1, t)));
 
+function leafy(from: THREE.ColorRepresentation, to: THREE.ColorRepresentation) {
+  const dark = new THREE.Color(from);
+  const light = new THREE.Color(to);
+  return (geometry: THREE.BufferGeometry, mix: (p: THREE.Vector3, n: THREE.Vector3) => number) =>
+    paint(plain(geometry), (out, p, n) => lerpColor(dark, light, mix(p, n), out));
+}
+
 function trunk(points: [number, number, number][], radii: number[], bark: THREE.Color): THREE.BufferGeometry {
   const rings: Ring[] = points.map((p, i) => ({ p, rx: radii[i], ry: radii[i] }));
   const geometry = loft(rings, { ref: [0, 0, 1], segments: 7, sub: 2, color: bark, capStart: false });
-  return tint(plain(geometry), (out, p) => {
+  return paint(plain(geometry), (out, p) => {
     out.copy(bark).multiplyScalar(0.75 + noise2(p.y * 3, p.x * 9 + p.z * 9, 5) * 0.5);
   });
 }
 
 export function broadleaf(seed: number, leaf: string, leafDark: string): THREE.BufferGeometry {
-  const light = new THREE.Color(leaf);
-  const dark = new THREE.Color(leafDark);
+  const leaves = leafy(leafDark, leaf);
   const bark = new THREE.Color('#4a3524');
   const rand = (i: number) => noise2(i * 7.31 + seed * 3.7, seed * 1.3 + i, seed);
   const height = 2.4 + rand(1) * 1.3;
@@ -91,16 +80,9 @@ export function broadleaf(seed: number, leaf: string, leafDark: string): THREE.B
     const lift = i === 0 ? 0.6 : (rand(i + 30) - 0.45) * 2.4;
     const part = blob(size, i === 0 ? 2 : 1, seed * 13 + i * 5, 0.8, 0.75);
     part.translate(centre.x + Math.cos(angle) * radius, centre.y + lift, centre.z + Math.sin(angle) * radius);
+    const up = (p: THREE.Vector3) => (p.y - (centre.y - 2.4)) / 5.4;
     parts.push(
-      tint(plain(part), (out, p, n) => {
-        const up = (p.y - (centre.y - 2.4)) / 5.4;
-        lerpColor(
-          dark,
-          light,
-          0.05 + up * 0.55 + n.y * 0.3 + (noise2(p.x * 2.1, p.z * 2.1 + p.y, seed) - 0.5) * 0.6,
-          out,
-        );
-      }),
+      leaves(part, (p, n) => 0.05 + up(p) * 0.55 + n.y * 0.3 + (noise2(p.x * 2.1, p.z * 2.1 + p.y, seed) - 0.5) * 0.6),
     );
   }
   for (const part of parts.slice(1)) {
@@ -154,7 +136,7 @@ export function conifer(seed: number, leaf: string, leafDark: string, snow: numb
     cone.computeVertexNormals();
     cone.translate(0, height * (0.22 + t * 0.7) + tierHeight / 2, 0);
     parts.push(
-      tint(plain(cone), (out, p, n) => {
+      paint(plain(cone), (out, p, n) => {
         const r = Math.hypot(p.x, p.z) / Math.max(0.2, radius);
         lerpColor(dark, light, 0.2 + r * 0.6 + (noise2(p.x * 3, p.z * 3 + p.y, seed) - 0.5) * 0.4, out);
         if (snow > 0) out.lerp(white, Math.max(0, Math.min(1, (n.y - 0.25) * 2.2 + (r - 0.5) * 0.6)) * snow);
@@ -185,7 +167,7 @@ export function palm(seed: number): THREE.BufferGeometry {
     ),
   ];
   const fronds = 11;
-  const positions: number[] = [];
+  const position: number[] = [];
   const colors: number[] = [];
   const color = new THREE.Color();
   for (let f = 0; f < fronds; f += 1) {
@@ -220,17 +202,14 @@ export function palm(seed: number): THREE.BufferGeometry {
         );
         const quad = side > 0 ? [a, b, ea, b, eb, ea] : [a, ea, b, b, ea, eb];
         for (const v of quad) {
-          positions.push(v.x, v.y, v.z);
+          position.push(v.x, v.y, v.z);
           lerpColor(dark, light, 0.25 + (i / segments) * 0.5 + (v === ea || v === eb ? 0.25 : 0), color);
           colors.push(color.r, color.g, color.b);
         }
       }
     }
   }
-  const leaves = new THREE.BufferGeometry();
-  leaves.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  leaves.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  leaves.setAttribute('uv', new THREE.BufferAttribute(new Float32Array((positions.length / 3) * 2), 2));
+  const leaves = bufferGeometry({ position, color: colors, uv: new Float32Array((position.length / 3) * 2) });
   leaves.computeVertexNormals();
   const normal = leaves.getAttribute('normal');
   for (let i = 0; i < normal.count; i += 1) {
@@ -241,14 +220,13 @@ export function palm(seed: number): THREE.BufferGeometry {
   parts.push(leaves);
   const crown = blob(0.28, 1, seed, 1, 0.2);
   crown.translate(top.x, top.y - 0.1, top.z);
-  parts.push(tint(plain(crown), (out) => out.set('#5a4a2c')));
+  parts.push(paint(plain(crown), (out) => out.set('#5a4a2c')));
   return mergeGeometries(parts);
 }
 
 export function acacia(seed: number): THREE.BufferGeometry {
   const bark = new THREE.Color('#5a4633');
-  const light = new THREE.Color('#7f9443');
-  const dark = new THREE.Color('#3f5a26');
+  const leaves = leafy('#3f5a26', '#7f9443');
   const rand = (i: number) => noise2(i * 4.7 + seed * 2.3, seed + i * 1.1, seed + 120);
   const height = 4.2 + rand(1) * 1.5;
   const parts: THREE.BufferGeometry[] = [
@@ -278,26 +256,18 @@ export function acacia(seed: number): THREE.BufferGeometry {
     );
     const pad = blob(1.7 + rand(i + 15) * 0.7, 2, seed * 3 + i, 0.24, 0.5);
     pad.translate(Math.cos(angle) * reach, height * 1.12, Math.sin(angle) * reach);
-    parts.push(
-      tint(plain(pad), (out, p, n) => {
-        lerpColor(dark, light, 0.35 + n.y * 0.5 + (noise2(p.x * 2, p.z * 2, seed) - 0.5) * 0.4, out);
-      }),
-    );
+    parts.push(leaves(pad, (p, n) => 0.35 + n.y * 0.5 + (noise2(p.x * 2, p.z * 2, seed) - 0.5) * 0.4));
   }
   const cap = blob(2.6, 2, seed * 7, 0.2, 0.5);
   cap.translate(0.1, height * 1.2, 0);
-  parts.push(
-    tint(plain(cap), (out, p, n) => {
-      lerpColor(dark, light, 0.4 + n.y * 0.5 + (noise2(p.x * 2, p.z * 2, seed) - 0.5) * 0.4, out);
-    }),
-  );
+  parts.push(leaves(cap, (p, n) => 0.4 + n.y * 0.5 + (noise2(p.x * 2, p.z * 2, seed) - 0.5) * 0.4));
   return mergeGeometries(parts);
 }
 
 export function cactus(seed: number): THREE.BufferGeometry {
   const green = new THREE.Color('#4d7c45');
   const rib = new THREE.Color('#345c33');
-  const paint = (out: THREE.Color, angle: number) => {
+  const ribs = (out: THREE.Color, angle: number) => {
     out.copy(green).lerp(rib, 0.5 + 0.5 * Math.sin(angle * 9));
   };
   const rand = (i: number) => noise2(i * 6.1 + seed, seed * 0.3 + i, seed + 160);
@@ -311,7 +281,7 @@ export function cactus(seed: number): THREE.BufferGeometry {
           { p: [0, height, 0], rx: 0.28, ry: 0.28 },
           { p: [0, height + 0.25, 0], rx: 0.06, ry: 0.06 },
         ],
-        { ref: [0, 0, 1], segments: 14, sub: 3, paint },
+        { ref: [0, 0, 1], segments: 14, sub: 3, paint: ribs },
       ),
     ),
   ];
@@ -329,7 +299,7 @@ export function cactus(seed: number): THREE.BufferGeometry {
             { p: [side * (reach + 0.12), y + up, 0], rx: 0.16, ry: 0.16 },
             { p: [side * (reach + 0.12), y + up + 0.18, 0], rx: 0.04, ry: 0.04 },
           ],
-          { ref: [0, 0, 1], segments: 10, sub: 3, paint },
+          { ref: [0, 0, 1], segments: 10, sub: 3, paint: ribs },
         ),
       ),
     );
@@ -338,17 +308,12 @@ export function cactus(seed: number): THREE.BufferGeometry {
 }
 
 export function bush(seed: number, leaf: string, leafDark: string): THREE.BufferGeometry {
-  const light = new THREE.Color(leaf);
-  const dark = new THREE.Color(leafDark);
+  const leaves = leafy(leafDark, leaf);
   const parts: THREE.BufferGeometry[] = [];
   for (let i = 0; i < 3; i += 1) {
     const part = blob(0.8 + noise2(i, seed, 9) * 0.5, 1, seed + i * 11, 0.75, 0.5);
     part.translate((noise2(i * 3, seed, 4) - 0.5) * 1.4, 0.45, (noise2(seed, i * 5, 6) - 0.5) * 1.4);
-    parts.push(
-      tint(plain(part), (out, p, n) => {
-        lerpColor(dark, light, 0.2 + p.y * 0.5 + n.y * 0.2 + (noise2(p.x * 3, p.z * 3, seed) - 0.5) * 0.4, out);
-      }),
-    );
+    parts.push(leaves(part, (p, n) => 0.2 + p.y * 0.5 + n.y * 0.2 + (noise2(p.x * 3, p.z * 3, seed) - 0.5) * 0.4));
   }
   return mergeGeometries(parts);
 }
@@ -358,15 +323,16 @@ export function rock(seed: number, base: string): THREE.BufferGeometry {
   const dark = light.clone().multiplyScalar(0.5);
   const geometry = blob(1, 2, seed * 17, 0.62, 0.9);
   geometry.translate(0, 0.3, 0);
-  return tint(plain(geometry), (out, p, n) => {
-    lerpColor(dark, light, 0.25 + n.y * 0.5 + (fbm2(p.x * 3 + seed, p.z * 3 + p.y * 2, 3, seed) - 0.5) * 0.9, out);
-  });
+  return leafy(dark, light)(
+    geometry,
+    (p, n) => 0.25 + n.y * 0.5 + (fbm2(p.x * 3 + seed, p.z * 3 + p.y * 2, 3, seed) - 0.5) * 0.9,
+  );
 }
 
 export function grassTuft(tall: number, light: string, dark: string): THREE.BufferGeometry {
-  const positions: number[] = [];
+  const position: number[] = [];
   const colors: number[] = [];
-  const uvs: number[] = [];
+  const uv: number[] = [];
   const tip = new THREE.Color(light);
   const base = new THREE.Color(dark);
   const color = new THREE.Color();
@@ -400,21 +366,15 @@ export function grassTuft(tall: number, light: string, dark: string): THREE.Buff
         [b1, tb],
         [b0, tb],
       ] as const) {
-        positions.push(v[0], v[1], v[2]);
+        position.push(v[0], v[1], v[2]);
         lerpColor(base, tip, t, color);
         colors.push(color.r, color.g, color.b);
-        uvs.push(0.5, t);
+        uv.push(0.5, t);
       }
     }
   }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  const normals = new Float32Array(positions.length);
-  for (let i = 0; i < normals.length; i += 3) normals[i + 1] = 1;
-  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  return geometry;
+  const normal = position.map((_, i) => (i % 3 === 1 ? 1 : 0));
+  return bufferGeometry({ position, color: colors, uv, normal });
 }
 
 export function swayMaterial(
@@ -424,36 +384,32 @@ export function swayMaterial(
   from: number,
   mode: 'tree' | 'grass',
 ): THREE.MeshStandardMaterial {
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = time;
-    const sway =
-      mode === 'tree'
-        ? [
-            '#ifdef USE_INSTANCING',
-            'vec2 swayOrigin = instanceMatrix[3].xz;',
-            '#else',
-            'vec2 swayOrigin = vec2(0.0);',
-            '#endif',
-            `float swayWeight = max(0.0, transformed.y - ${from.toFixed(2)});`,
-            'float swayPhase = uTime * 1.1 + swayOrigin.x * 0.21 + swayOrigin.y * 0.17;',
-            `transformed.x += (sin(swayPhase) + 0.4 * sin(swayPhase * 2.7 + transformed.y)) * swayWeight * ${amount.toFixed(4)};`,
-            `transformed.z += cos(swayPhase * 0.83 + transformed.x * 0.6) * swayWeight * ${(amount * 0.7).toFixed(4)};`,
-          ]
-        : [
-            '#ifdef USE_INSTANCING',
-            'vec2 swayOrigin = instanceMatrix[3].xz;',
-            '#else',
-            'vec2 swayOrigin = vec2(0.0);',
-            '#endif',
-            'float swayWeight = uv.y * uv.y;',
-            'float swayPhase = uTime * 2.1 + swayOrigin.x * 0.35 + swayOrigin.y * 0.27;',
-            `transformed.x += (sin(swayPhase) * 0.7 + sin(swayPhase * 2.3 + swayOrigin.y) * 0.3 + 0.5) * swayWeight * ${amount.toFixed(4)};`,
-            `transformed.z += cos(swayPhase * 1.31) * swayWeight * ${(amount * 0.6).toFixed(4)};`,
-          ];
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nuniform float uTime;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>\n${sway.join('\n')}`);
-  };
-  material.customProgramCacheKey = () => `sway:${mode}:${amount}:${from}`;
+  const sway =
+    mode === 'tree'
+      ? [
+          `float swayWeight = max(0.0, transformed.y - ${from.toFixed(2)});`,
+          'float swayPhase = uTime * 1.1 + swayOrigin.x * 0.21 + swayOrigin.y * 0.17;',
+          `transformed.x += (sin(swayPhase) + 0.4 * sin(swayPhase * 2.7 + transformed.y)) * swayWeight * ${amount.toFixed(4)};`,
+          `transformed.z += cos(swayPhase * 0.83 + transformed.x * 0.6) * swayWeight * ${(amount * 0.7).toFixed(4)};`,
+        ]
+      : [
+          'float swayWeight = uv.y * uv.y;',
+          'float swayPhase = uTime * 2.1 + swayOrigin.x * 0.35 + swayOrigin.y * 0.27;',
+          `transformed.x += (sin(swayPhase) * 0.7 + sin(swayPhase * 2.3 + swayOrigin.y) * 0.3 + 0.5) * swayWeight * ${amount.toFixed(4)};`,
+          `transformed.z += cos(swayPhase * 1.31) * swayWeight * ${(amount * 0.6).toFixed(4)};`,
+        ];
+  const origin = [
+    '#ifdef USE_INSTANCING',
+    'vec2 swayOrigin = instanceMatrix[3].xz;',
+    '#else',
+    'vec2 swayOrigin = vec2(0.0);',
+    '#endif',
+  ];
+  extendShader(
+    material,
+    `sway:${mode}:${amount}:${from}`,
+    { uTime: time },
+    { common: 'uniform float uTime;', begin_vertex: [...origin, ...sway].join('\n') },
+  );
   return material;
 }

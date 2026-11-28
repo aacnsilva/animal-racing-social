@@ -37,24 +37,14 @@ pub struct SegmentSpec {
     pub grade: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SegmentKind {
-    Straight,
-    Curve,
-    TightCurve,
-    Uphill,
-    Downhill,
-}
-
-impl SegmentKind {
-    pub fn key(self) -> &'static str {
-        match self {
-            SegmentKind::Straight => "STRAIGHT",
-            SegmentKind::Curve => "CURVE",
-            SegmentKind::TightCurve => "TIGHT_CURVE",
-            SegmentKind::Uphill => "UPHILL",
-            SegmentKind::Downhill => "DOWNHILL",
-        }
+keyed_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SegmentKind {
+        Straight => "STRAIGHT",
+        Curve => "CURVE",
+        TightCurve => "TIGHT_CURVE",
+        Uphill => "UPHILL",
+        Downhill => "DOWNHILL",
     }
 }
 
@@ -69,9 +59,7 @@ impl Venue {
                     .angle
                     .ok_or_else(|| EngineError::InvalidVenue("curve without angle".into()))?;
                 if radius <= 0.0 || angle <= 0.0 {
-                    return Err(EngineError::InvalidVenue(
-                        "curve radius/angle must be positive".into(),
-                    ));
+                    bail!(InvalidVenue, "curve radius/angle must be positive");
                 }
                 Ok(radius * angle * core::f64::consts::PI / 180.0)
             }
@@ -80,9 +68,7 @@ impl Venue {
                     EngineError::InvalidVenue(format!("{} without length", spec.kind))
                 })?;
                 if length <= 0.0 {
-                    return Err(EngineError::InvalidVenue(
-                        "segment length must be positive".into(),
-                    ));
+                    bail!(InvalidVenue, "segment length must be positive");
                 }
                 Ok(length)
             }
@@ -94,18 +80,16 @@ impl Venue {
 
     pub fn validate(&self) -> Result<(), EngineError> {
         if self.segments.is_empty() {
-            return Err(EngineError::InvalidVenue("no segments".into()));
+            bail!(InvalidVenue, "no segments");
         }
         if !(self.lap_length.is_finite() && self.lap_length > 0.0) {
-            return Err(EngineError::InvalidVenue(
-                "lapLength must be positive".into(),
-            ));
+            bail!(InvalidVenue, "lapLength must be positive");
         }
         if self.lanes == 0 || self.lanes > 20 {
-            return Err(EngineError::InvalidVenue("lanes out of range".into()));
+            bail!(InvalidVenue, "lanes out of range");
         }
         if self.laps_range[0] == 0 || self.laps_range[1] < self.laps_range[0] {
-            return Err(EngineError::InvalidVenue("lapsRange invalid".into()));
+            bail!(InvalidVenue, "lapsRange invalid");
         }
         for spec in &self.segments {
             Venue::segment_length(spec)?;
@@ -151,10 +135,13 @@ impl Track {
             .habitat_of_surface(&venue.surface)
             .unwrap_or_default();
         if venue_habitat != species.habitat {
-            return Err(EngineError::InvalidVenue(format!(
+            bail!(
+                InvalidVenue,
                 "{} venue {} cannot host {} species",
-                venue_habitat, venue.id, species.habitat
-            )));
+                venue_habitat,
+                venue.id,
+                species.habitat
+            );
         }
         let surface_affinity = *species
             .surface_affinity
@@ -165,14 +152,12 @@ impl Track {
         let surface_drain = species.surface_stamina_drain[&venue.surface];
         let surface_stumble = species.surface_stumble[&venue.surface];
         let physics = &params.physics;
-        let mut raw_lengths = Vec::with_capacity(venue.segments.len());
-        let mut raw_total = 0.0;
-        for spec in &venue.segments {
-            let length = Venue::segment_length(spec)?;
-            raw_lengths.push(length);
-            raw_total += length;
-        }
-        let scale = venue.lap_length / raw_total;
+        let raw_lengths = venue
+            .segments
+            .iter()
+            .map(Venue::segment_length)
+            .collect::<Result<Vec<_>, _>>()?;
+        let scale = venue.lap_length / raw_lengths.iter().sum::<f64>();
         let mut segments = Vec::with_capacity(venue.segments.len());
         let mut position = 0.0;
         let mut weighted_drain = 0.0;
@@ -181,12 +166,11 @@ impl Track {
             position += length;
             let grade = spec.grade.unwrap_or(0.0).abs();
             let radius = spec.radius.unwrap_or(0.0);
-            let kind = match spec.kind.as_str() {
-                "CURVE" if radius < physics.tight_curve_radius => SegmentKind::TightCurve,
-                "CURVE" => SegmentKind::Curve,
-                "UPHILL" => SegmentKind::Uphill,
-                "DOWNHILL" => SegmentKind::Downhill,
-                _ => SegmentKind::Straight,
+            let kind = match SegmentKind::parse(&spec.kind) {
+                Some(SegmentKind::Curve) if radius < physics.tight_curve_radius => {
+                    SegmentKind::TightCurve
+                }
+                kind => kind.unwrap_or(SegmentKind::Straight),
             };
             let affinity = species.segment_affinity[kind.key()];
             let (grade_speed, grade_drain) = match kind {
@@ -200,21 +184,17 @@ impl Track {
                 ),
                 _ => (1.0, 1.0),
             };
-            let speed_cap = match kind {
-                SegmentKind::Curve | SegmentKind::TightCurve => {
-                    libm::sqrt(species.lateral_grip * surface_grip * radius)
-                }
-                _ => f64::INFINITY,
+            let curved = matches!(kind, SegmentKind::Curve | SegmentKind::TightCurve);
+            let speed_cap = if curved {
+                libm::sqrt(species.lateral_grip * surface_grip * radius)
+            } else {
+                f64::INFINITY
             };
             let drain_factor = surface_drain * grade_drain;
             weighted_drain += drain_factor * length;
             segments.push(TrackSegment {
                 end: position,
-                radius: if matches!(kind, SegmentKind::Curve | SegmentKind::TightCurve) {
-                    radius
-                } else {
-                    0.0
-                },
+                radius: if curved { radius } else { 0.0 },
                 speed_factor: surface_affinity * affinity * grade_speed,
                 speed_cap,
                 drain_factor,
@@ -283,9 +263,7 @@ pub fn parse_venues(text: &str) -> Result<Vec<Venue>, EngineError> {
         serde_json::Value::Array(items) => items,
         object @ serde_json::Value::Object(_) => vec![object],
         _ => {
-            return Err(EngineError::InvalidVenue(
-                "expected an array or an object".into(),
-            ));
+            bail!(InvalidVenue, "expected an array or an object");
         }
     };
     list.into_iter()

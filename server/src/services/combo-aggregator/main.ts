@@ -1,11 +1,11 @@
 import { many, one, tx } from '../../lib/db.ts';
-import { payload, runConsumer, Topics, type PayloadOf } from '../../lib/kafka.ts';
+import { payload, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
-import { instruments } from '../../lib/instruments.ts';
 import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { activeSpan } from '../../lib/telemetry.ts';
 import { foldCombo } from '../../domain/settlement.ts';
+import { recordSettled } from '../settlement/main.ts';
 
 async function onLegSettled(runtime: Runtime, leg: PayloadOf<'legSettled'>): Promise<void> {
   await tx(runtime.pool, async (client) => {
@@ -48,15 +48,7 @@ async function onLegSettled(runtime: Runtime, leg: PayloadOf<'legSettled'>): Pro
       'SELECT r.finished_at FROM market.markets m JOIN racing.races r USING (race_id) WHERE m.market_id = $1',
       [leg.marketId],
     );
-    if (race?.finished_at)
-      instruments.settlementLag().record(Math.max(0, (Date.now() - race.finished_at.getTime()) / 1000), {
-        bet_type: 'COMBO',
-        outcome: outcome.status,
-      });
-    if (outcome.payout > 0)
-      instruments
-        .pointsReturned()
-        .add(outcome.payout, { bet_type: 'COMBO', kind: outcome.status === 'VOID' ? 'refund' : 'payout' });
+    recordSettled('COMBO', outcome.status, outcome.payout, race?.finished_at);
     activeSpan()?.setAttributes({ 'ars.flow': 'settlement', 'ars.bet_outcome': outcome.status });
     log.info('combo settled', { betId: leg.betId, outcome: outcome.status, payout: outcome.payout });
   });
@@ -64,16 +56,5 @@ async function onLegSettled(runtime: Runtime, leg: PayloadOf<'legSettled'>): Pro
 
 export async function start(): Promise<void> {
   const runtime = await bootstrap('combo-aggregator', { outbox: ['betting'] });
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'combo-aggregator',
-      topics: [Topics.betEvents],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: async (envelope) => {
-        if (envelope.payload?.$case === 'legSettled') await onLegSettled(runtime, envelope.payload.value);
-      },
-    }),
-  );
+  await runtime.consume('combo-aggregator', [Topics.betEvents], { legSettled: (leg) => onLegSettled(runtime, leg) });
 }

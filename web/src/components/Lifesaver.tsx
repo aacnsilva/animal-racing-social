@@ -19,9 +19,6 @@ type Phase = 'sinking' | 'throwing' | 'pulling' | 'saved' | 'missed';
 const RACERS = ['🐌', '🐢', '🦒', '🐎', '🐕', '🦤', '🐇'];
 const THROW_MS = 1150;
 const PULL_MS = 1800;
-const CONFETTI = Array.from({ length: 28 }, (_, index) => index);
-const DROPS = Array.from({ length: 8 }, (_, index) => index);
-const BUBBLES = Array.from({ length: 5 }, (_, index) => index);
 
 function reducedMotion(): boolean {
   try {
@@ -92,6 +89,16 @@ function Waves() {
   );
 }
 
+function Bits({ className, count }: { className: string; count: number }) {
+  return (
+    <div className={className}>
+      {Array.from({ length: count }, (_, index) => (
+        <span key={index} style={{ ['--i' as string]: index }} />
+      ))}
+    </div>
+  );
+}
+
 function RescueDialog() {
   const lifesaver = useStore(lifesaverStore);
   const wallet = useStore(walletStore);
@@ -148,27 +155,17 @@ function RescueDialog() {
     void refreshLifesaver();
   };
 
-  const title =
-    phase === 'saved'
-      ? 'Saved!'
-      : phase === 'missed'
-        ? 'Splash… it missed!'
-        : phase === 'pulling'
-          ? 'Heave-ho!'
-          : phase === 'throwing'
-            ? 'Lifesaver incoming!'
-            : 'Racer overboard!';
-
-  const text =
-    phase === 'saved'
-      ? `+${fmtPoints(amount)} points and back on dry land. Race wisely!`
-      : phase === 'missed'
-        ? (error ?? 'Something went wrong.')
-        : phase === 'pulling'
-          ? 'Hold on tight, we are hauling you back to the track…'
-          : phase === 'throwing'
-            ? 'Grab on!'
-            : `You are out of points and sinking fast. Grab a free lifesaver worth ${fmtPoints(amount)} points.`;
+  const copy: Record<Phase, [string, string]> = {
+    sinking: [
+      'Racer overboard!',
+      `You are out of points and sinking fast. Grab a free lifesaver worth ${fmtPoints(amount)} points.`,
+    ],
+    throwing: ['Lifesaver incoming!', 'Grab on!'],
+    pulling: ['Heave-ho!', 'Hold on tight, we are hauling you back to the track…'],
+    saved: ['Saved!', `+${fmtPoints(amount)} points and back on dry land. Race wisely!`],
+    missed: ['Splash… it missed!', error ?? 'Something went wrong.'],
+  };
+  const [title, text] = copy[phase];
 
   return (
     <div className="rescue-backdrop" data-testid="lifesaver-dialog" data-phase={phase}>
@@ -189,16 +186,8 @@ function RescueDialog() {
               <div className="rescue-help">{phase === 'saved' ? 'Phew!' : 'Help!'}</div>
               <div className="rescue-sign num">{fmtPoints(counted)} pts</div>
               <div className="rescue-racer">{racer}</div>
-              <div className="rescue-bubbles">
-                {BUBBLES.map((index) => (
-                  <span key={index} style={{ ['--i' as string]: index }} />
-                ))}
-              </div>
-              <div className="rescue-drips">
-                {DROPS.map((index) => (
-                  <span key={index} style={{ ['--i' as string]: index }} />
-                ))}
-              </div>
+              <Bits className="rescue-bubbles" count={5} />
+              <Bits className="rescue-drips" count={8} />
             </div>
             <div className="rescue-throw-x">
               <div className="rescue-throw-y">
@@ -207,18 +196,10 @@ function RescueDialog() {
                 </div>
               </div>
             </div>
-            <div className="rescue-splash">
-              {DROPS.map((index) => (
-                <span key={index} style={{ ['--i' as string]: index }} />
-              ))}
-            </div>
+            <Bits className="rescue-splash" count={8} />
           </div>
           <Waves />
-          <div className="rescue-confetti">
-            {CONFETTI.map((index) => (
-              <span key={index} style={{ ['--i' as string]: index }} />
-            ))}
-          </div>
+          <Bits className="rescue-confetti" count={28} />
         </div>
         <div className="rescue-copy">
           <h2 id="rescue-title">{title}</h2>

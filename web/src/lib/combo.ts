@@ -4,7 +4,6 @@ import type { BetSelection, MarketType, PricePolicy } from './types';
 export type ComboLeg = {
   raceId: string;
   raceLabel: string;
-  raceStartAt: string;
   marketId: string;
   marketType: MarketType;
   marketParams: Record<string, number>;

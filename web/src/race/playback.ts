@@ -20,9 +20,7 @@ export interface FrameSource {
 
 type FinishInfo = { tick: number; speed: number };
 
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
 function blend(
   from: Map<string, TickEntrant> | null,
@@ -240,7 +238,6 @@ export class ReplayPlayback implements FrameSource {
       this.lastNotifiedTick = index;
       this.notify();
     }
-    const frame = blend(byId(current), next, alpha, this.tickMs, this.finishes);
-    return frame;
+    return blend(byId(current), next, alpha, this.tickMs, this.finishes);
   }
 }

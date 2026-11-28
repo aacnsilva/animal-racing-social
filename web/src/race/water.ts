@@ -4,65 +4,46 @@ import { buildAquarium } from './water-aquarium';
 import { buildPool } from './water-pool';
 import { buildOpenSea } from './water-sea';
 import { waterPatch } from './water-shaders';
-import type { FogSpec, Stage, VenueHints } from './water-stage';
+import type { FogSpec } from './water-stage';
 
-export type WaterTheme = 'POOL' | 'AQUARIUM' | 'OPEN_SEA';
-
-const THEMES: readonly WaterTheme[] = ['POOL', 'AQUARIUM', 'OPEN_SEA'];
+const THEMES = ['POOL', 'AQUARIUM', 'OPEN_SEA'] as const;
+type WaterTheme = (typeof THEMES)[number];
+const BUILDERS = { POOL: buildPool, AQUARIUM: buildAquarium, OPEN_SEA: buildOpenSea };
 
 export function waterTheme(surface: string): WaterTheme | null {
   return THEMES.find((theme) => theme === surface) ?? null;
 }
 
-export type WaterVenue = {
+type WaterVenue = {
   group: THREE.Group;
   textures: THREE.Texture[];
-  level: number;
-  animate: (time: number) => void;
   update: (time: number, camera?: THREE.Camera) => void;
-  fog: { water: FogSpec; air: FogSpec };
-  background: { water: string; air: string | null };
-  sun: { direction: THREE.Vector3; color: string; intensity: number };
-  ambient: { sky: string; ground: string; intensity: number };
-  environmentIntensity: number;
-  indoor: boolean;
+  fog: { air: FogSpec };
+  backdrop: string | null;
   setSun: (direction: THREE.Vector3) => void;
   patchMaterial: <T extends THREE.Material>(material: T, caustics?: number) => T;
 };
 
-type Colors = { track: string; ground: string; infield: string; accent: string; sky: string; fog: string };
-
-function venue(stage: Stage, hints: VenueHints): WaterVenue {
+export function buildWaterVenue(
+  theme: WaterTheme,
+  track: TrackPath,
+  random: () => number,
+  _colors: unknown,
+): WaterVenue {
+  const { stage, air, backdrop = null } = BUILDERS[theme](track, random);
   const uniforms = stage.uniforms;
-  const animate = (time: number) => {
-    uniforms.uTime.value = time;
-  };
   return {
     group: stage.group,
     textures: stage.textures,
-    level: stage.look.level,
-    animate,
-    update: animate,
-    ...hints,
+    update: (time) => {
+      uniforms.uTime.value = time;
+    },
+    fog: { air },
+    backdrop,
     setSun: (direction) => {
       uniforms.uSunDir.value.copy(direction).normalize();
       stage.shaftDirection();
     },
     patchMaterial: (material, caustics = 1) => waterPatch(material, uniforms, { caustics }),
   };
-}
-
-export function buildWaterVenue(
-  theme: WaterTheme,
-  track: TrackPath,
-  random: () => number,
-  _colors: Colors,
-): WaterVenue {
-  const built =
-    theme === 'POOL'
-      ? buildPool(track, random)
-      : theme === 'AQUARIUM'
-        ? buildAquarium(track, random)
-        : buildOpenSea(track, random);
-  return venue(built.stage, built.hints);
 }

@@ -46,31 +46,19 @@ export type RoomView = {
   raceNo: number;
   seed: number;
   startAt: number;
-  players: {
-    id: string;
-    name: string;
-    slot: number;
-    species: ArcadeSpecies;
-    connected: boolean;
-    racing: boolean;
-    loaded: boolean;
-    finishMs: number | null;
-  }[];
+  players: Omit<Player, 'sample' | 'sampleAt' | 'sampleFresh'>[];
 };
 
 export type ArcadeError = { code: string; message: string };
 
-export function isSpecies(value: unknown): value is ArcadeSpecies {
-  return ARCADE_SPECIES.some((entry) => entry === value);
-}
+const member =
+  <T>(list: readonly T[]) =>
+  (value: unknown): value is T =>
+    list.some((entry) => entry === value);
 
-function isTrack(value: unknown): value is ArcadeTrack {
-  return ARCADE_TRACKS.some((entry) => entry === value);
-}
-
-function isDifficulty(value: unknown): value is ArcadeDifficulty {
-  return ARCADE_DIFFICULTIES.some((entry) => entry === value);
-}
+export const isSpecies = member(ARCADE_SPECIES);
+const isTrack = member(ARCADE_TRACKS);
+const isDifficulty = member(ARCADE_DIFFICULTIES);
 
 export function normalizeCode(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -130,16 +118,7 @@ export class Room {
       startAt: this.startAt,
       players: [...this.players.values()]
         .toSorted((a, b) => a.slot - b.slot)
-        .map((p) => ({
-          id: p.id,
-          name: p.name,
-          slot: p.slot,
-          species: p.species,
-          connected: p.connected,
-          racing: p.racing,
-          loaded: p.loaded,
-          finishMs: p.finishMs,
-        })),
+        .map(({ sample: _sample, sampleAt: _sampleAt, sampleFresh: _fresh, ...player }) => player),
     };
   }
 
