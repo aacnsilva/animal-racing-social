@@ -90,16 +90,19 @@ fn register_markets(
                     MarketStatus::Open
                 },
                 selections: selections.remove(&market_id).unwrap_or_default(),
-                price_version: row
-                    .get::<_, i32>(5)
-                    .max(0)
-                    .unsigned_abs()
-                    .max(cached_versions.get(&market_id).copied().unwrap_or(0)),
+                price_version: seeded_price_version(
+                    row.get::<_, i32>(5),
+                    cached_versions.get(&market_id).copied(),
+                ),
             },
         );
         market_count += 1;
     }
     market_count
+}
+
+fn seeded_price_version(stored: i32, cached: Option<u32>) -> u32 {
+    stored.max(0).unsigned_abs().max(cached.unwrap_or(0))
 }
 
 pub async fn rebuild(app: &Shared) -> Res<()> {
@@ -181,4 +184,57 @@ pub async fn rebuild(app: &Shared) -> Res<()> {
         races.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ars_prop::{Config, check, ensure};
+
+    use super::seeded_price_version;
+
+    #[test]
+    fn price_versions_never_move_backwards_after_a_restart_b5cec77() {
+        check(
+            "rebuilt price versions are the newest known version",
+            Config::cases(2000),
+            |source| {
+                let stored = source.i32_in(i32::MIN, i32::MAX);
+                let cached = source.bool().then(|| source.u32_in(0, u32::MAX));
+                (stored, cached)
+            },
+            |&(stored, cached)| {
+                let seeded = seeded_price_version(stored, cached);
+                let from_db = u32::try_from(stored.max(0)).expect("non-negative i32 fits u32");
+                ensure(seeded >= from_db, || {
+                    format!("{seeded} trails Postgres {from_db}")
+                })?;
+                ensure(cached.is_none_or(|redis| seeded >= redis), || {
+                    format!("{seeded} trails Redis {cached:?}")
+                })?;
+                ensure(seeded == from_db.max(cached.unwrap_or(0)), || {
+                    format!("{seeded} is not the newest of {from_db} and {cached:?}")
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn the_next_published_version_always_supersedes_every_quote_b5cec77() {
+        check(
+            "versions published after a restart are strictly newer",
+            Config::cases(1000),
+            |source| {
+                let redis = source.u32_in(0, 1_000_000);
+                let lag = source.u32_in(0, 500);
+                (redis, redis.saturating_sub(lag))
+            },
+            |&(redis, postgres)| {
+                let stored = i32::try_from(postgres).expect("small version fits i32");
+                let next = seeded_price_version(stored, Some(redis)) + 1;
+                ensure(next > redis, || {
+                    format!("next version {next} would repeat Redis {redis}")
+                })
+            },
+        );
+    }
 }

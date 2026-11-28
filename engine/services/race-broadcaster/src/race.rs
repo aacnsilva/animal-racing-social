@@ -215,7 +215,7 @@ async fn start_race(ctx: &Ctx, clock: &Clock, laps: u32) -> Res<Start> {
                 .publish_payload(RACE_LIFECYCLE, &race_id.to_string(), payload)
                 .await?;
             metrics::start_delay(&clock.race_class, clock.start_at, SystemTime::now());
-            tracing::info!(raceId = %race_id, laps, "race {race_id} LIVE ({laps} laps)");
+            tracing::info!(raceId = %race_id, laps, "{}", live_message(race_id, laps));
             Ok(Start::Live)
         }
         None => match current_status(ctx, race_id)
@@ -530,4 +530,55 @@ pub async fn state_status(ctx: &Ctx, race_id: i64) -> Option<String> {
     let text: Option<String> = redis.get(state_key(race_id)).await.ok().flatten();
     let value: serde_json::Value = serde_json::from_str(&text?).ok()?;
     value["status"].as_str().map(str::to_string)
+}
+
+fn live_message(race_id: i64, laps: u32) -> String {
+    format!("race {race_id} LIVE ({laps} laps)")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use ars_prop::{Config, check, ensure};
+
+    use super::live_message;
+
+    fn numbers(text: &str) -> BTreeSet<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn going_live_logs_only_public_facts_2ac50d8() {
+        check(
+            "the LIVE log line never carries the tick count",
+            Config::cases(2000),
+            |source| {
+                (
+                    source.i64_in(1, i64::MAX),
+                    source.u32_in(1, 40),
+                    source.u32_in(1, 20_000),
+                )
+            },
+            |&(race_id, laps, finish_tick)| {
+                let message = live_message(race_id, laps);
+                let public = numbers(&format!("{race_id} {laps}"));
+                let logged = numbers(&message);
+                ensure(logged.is_subset(&public), || {
+                    format!("'{message}' logs numbers that are not public")
+                })?;
+                let secret = finish_tick.to_string();
+                ensure(
+                    !logged.contains(&secret) || public.contains(&secret),
+                    || format!("'{message}' reveals the {finish_tick}-tick race length"),
+                )?;
+                ensure(!message.contains("ticks"), || {
+                    format!("'{message}' mentions ticks")
+                })
+            },
+        );
+    }
 }

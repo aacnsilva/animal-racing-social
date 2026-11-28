@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { TrackPath } from '../lib/track';
+import { gridIndices, type TrackPath } from '../lib/track';
 import { acacia, broadleaf, bush, cactus, conifer, grassTuft, palm, rock, swayMaterial } from './foliage';
 import { fbm2, noise2 } from './kit';
 import { addMacroVariation, surfaceMaterial, surfaceTextures } from './textures';
@@ -173,7 +173,7 @@ function ribbon(
   const columns = offsets.length;
   const p = { x: 0, y: 0, z: 0 };
   const color = new THREE.Color();
-  samples.forEach((s, i) => {
+  samples.forEach((s) => {
     offsets.forEach((offset, c) => {
       track.point(s, offset, p);
       positions.push(p.x, p.y + lifts[c], p.z);
@@ -182,16 +182,8 @@ function ribbon(
       paint?.(color, s, c);
       colors.push(color.r, color.g, color.b);
     });
-    if (i === 0) return;
-    for (let c = 0; c < columns - 1; c += 1) {
-      const p00 = (i - 1) * columns + c;
-      const p01 = p00 + 1;
-      const p10 = i * columns + c;
-      const p11 = p10 + 1;
-      if (track.winding > 0) index.push(p00, p10, p01, p01, p10, p11);
-      else index.push(p00, p01, p10, p01, p11, p10);
-    }
   });
+  index.push(...gridIndices(samples.length, columns, track.winding));
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));

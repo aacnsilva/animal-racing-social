@@ -9,6 +9,8 @@ import { HOUR_MS, MINUTE_MS, utcDay } from '../../lib/time.ts';
 import { adminPointsNotification } from '../../domain/adminPoints.ts';
 import {
   isEnabled,
+  raceStartingKey,
+  raceStartingRecipients,
   settledType,
   type NotificationSettings,
   type NotificationType,
@@ -219,18 +221,27 @@ async function raceStartingAlerts(runtime: Runtime): Promise<void> {
     `SELECT race_id FROM racing.races WHERE status IN ('OPEN', 'LOCKED') AND start_at <= now() + interval '2 minutes' AND start_at > now()`,
   );
   for (const race of races) {
-    const users = await many(
+    const key = raceStartingKey(race.race_id);
+    const bettors = await many<{ user_id: string }>(
       runtime.pool,
       `SELECT DISTINCT l.user_id FROM betting.bet_legs l JOIN betting.bets b USING (user_id, bet_id)
-       WHERE l.race_id = $1 AND b.status IN ('PENDING', 'ACCEPTED')
-         AND NOT EXISTS (SELECT 1 FROM notification.notifications n WHERE n.user_id = l.user_id AND n.dedupe_key = 'RACE_STARTING:' || l.race_id)`,
+       WHERE l.race_id = $1 AND b.status IN ('PENDING', 'ACCEPTED')`,
       [race.race_id],
+    );
+    if (bettors.length === 0) continue;
+    const alerted = await many<{ user_id: string }>(
+      runtime.pool,
+      'SELECT user_id FROM notification.notifications WHERE user_id = ANY($1::bigint[]) AND dedupe_key = $2',
+      [bettors.map((row) => row.user_id), key],
+    );
+    const users = raceStartingRecipients(
+      bettors.map((row) => row.user_id),
+      new Set(alerted.map((row) => row.user_id)),
     );
     if (users.length === 0) continue;
     const context = await raceLabel(runtime, race.race_id);
     await tx(runtime.pool, async (client) => {
-      for (const user of users)
-        await notify(runtime, client, user.user_id, 'RACE_STARTING', `RACE_STARTING:${race.race_id}`, context);
+      for (const userId of users) await notify(runtime, client, userId, 'RACE_STARTING', key, context);
     });
     log.info('race starting alerts', { raceId: race.race_id, users: users.length });
   }

@@ -3,6 +3,7 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { FullScreenQuad, Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { isSoftwareRenderer, TierGovernor } from './viewport';
 
 class FinishPass extends Pass {
   private quad: FullScreenQuad;
@@ -82,7 +83,7 @@ export function softwareRendered(renderer: THREE.WebGLRenderer): boolean {
   const gl = renderer.getContext();
   const info = gl.getExtension('WEBGL_debug_renderer_info');
   const name: unknown = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-  return typeof name === 'string' && /swiftshader|llvmpipe|software|basic render/i.test(name);
+  return isSoftwareRenderer(name);
 }
 
 export class Pipeline {
@@ -90,10 +91,7 @@ export class Pipeline {
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
   private renderer: THREE.WebGLRenderer;
-  private level: number;
-  private slow = 0;
-  private average = 1 / 60;
-  private settle = 0;
+  private governor: TierGovernor;
   private width = 1;
   private height = 1;
   onTier: ((tier: Tier) => void) | null = null;
@@ -107,7 +105,8 @@ export class Pipeline {
     this.camera = camera;
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
     const cores = navigator.hardwareConcurrency || 4;
-    this.level = software ? TIERS.length - 1 : coarse ? (cores >= 8 ? 1 : 2) : cores <= 4 ? 1 : 0;
+    const level = software ? TIERS.length - 1 : coarse ? (cores >= 8 ? 1 : 2) : cores <= 4 ? 1 : 0;
+    this.governor = new TierGovernor(level, TIERS.length - 1);
     const samples = software ? 0 : Math.min(4, renderer.capabilities.maxSamples);
     const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples });
     this.composer = new EffectComposer(renderer, target);
@@ -118,7 +117,7 @@ export class Pipeline {
   }
 
   get tier(): Tier {
-    return TIERS[this.level];
+    return TIERS[this.governor.level];
   }
 
   setSize(width: number, height: number): void {
@@ -143,18 +142,7 @@ export class Pipeline {
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.scene, this.camera);
     } else this.composer.render(dt);
-    if (dt <= 0 || this.level >= TIERS.length - 1) return;
-    this.settle += Math.min(dt, 0.5);
-    if (this.settle < 2) return;
-    const sample = Math.min(dt, 1);
-    this.average += (sample - this.average) * (sample > 0.1 ? 0.3 : 0.05);
-    if (this.average > 1 / 48) this.slow += Math.min(dt, 0.5);
-    else this.slow = Math.max(0, this.slow - dt * 0.5);
-    if (this.slow <= 1.5) return;
-    this.level = this.average > 0.12 ? TIERS.length - 1 : this.level + 1;
-    this.slow = 0;
-    this.settle = 0.5;
-    this.average = 1 / 60;
+    if (!this.governor.sample(dt)) return;
     this.setSize(this.width, this.height);
     this.onTier?.(this.tier);
   }

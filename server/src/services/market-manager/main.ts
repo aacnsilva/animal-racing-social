@@ -11,6 +11,7 @@ import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { withSpan } from '../../lib/telemetry.ts';
 import { DAY_MS } from '../../lib/time.ts';
 import { dbPrice, readPrice, writePrice } from '../../read/prices.ts';
+import { canCreateMarkets, lockAction, pendingAtStart } from '../../domain/marketLifecycle.ts';
 import {
   expandTemplate,
   shouldCloseInRunning,
@@ -135,7 +136,7 @@ export class MarketManager {
 
   async createMarkets(scheduled: PayloadOf<'raceScheduled'>): Promise<void> {
     const race = await one(this.pool, 'SELECT status FROM racing.races WHERE race_id = $1', [scheduled.raceId]);
-    if (!race || race.status === 'CANCELLED') return;
+    if (!canCreateMarkets(race?.status)) return;
     const existing = await one(this.pool, 'SELECT 1 FROM market.markets WHERE race_id = $1 LIMIT 1', [
       scheduled.raceId,
     ]);
@@ -219,7 +220,7 @@ export class MarketManager {
 
   async onLocked(raceId: string): Promise<void> {
     await tx(this.pool, async (client) => {
-      const started = (await this.raceStatus(client, raceId)) !== 'LOCKED';
+      const status = await this.raceStatus(client, raceId);
       const open = await many(
         client,
         `SELECT * FROM market.markets WHERE race_id = $1 AND status = 'OPEN' FOR UPDATE`,
@@ -227,7 +228,8 @@ export class MarketManager {
       );
       for (const market of open) {
         await this.snapshot(client, market.market_id, 'AT_LOCK');
-        if (market.closes_rule?.at === 'LOCK') {
+        const action = lockAction(market.closes_rule, status);
+        if (action === 'CLOSE') {
           await client.query(`UPDATE market.markets SET status = 'CLOSED', closed_at = now() WHERE market_id = $1`, [
             market.market_id,
           ]);
@@ -237,7 +239,7 @@ export class MarketManager {
             raceId,
             payload('marketClosed', { marketId: market.market_id, raceId, tick: 0 }),
           );
-        } else if (!started) {
+        } else if (action === 'SUSPEND') {
           await client.query(
             `UPDATE market.markets SET status = 'SUSPENDED', suspend_reason = 'LOCK' WHERE market_id = $1`,
             [market.market_id],
@@ -284,7 +286,7 @@ export class MarketManager {
         [raceId],
       );
       for (const market of pending) {
-        if (market.closes_rule?.at === 'LOCK') {
+        if (pendingAtStart(market.closes_rule) === 'CLOSE') {
           await client.query(`UPDATE market.markets SET status = 'CLOSED', closed_at = now() WHERE market_id = $1`, [
             market.market_id,
           ]);

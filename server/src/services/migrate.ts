@@ -5,6 +5,7 @@ import { Client } from 'pg';
 import { env, envInt } from '../lib/config.ts';
 import { allTopics, createKafka } from '../lib/kafka.ts';
 import { log } from '../lib/log.ts';
+import { pendingMigrations, speciesUpsert, type SpeciesSeed } from '../domain/migrations.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dbDir = env('DB_DIR', join(root, '..', 'db'));
@@ -40,17 +41,6 @@ type VenueSeed = {
   description: string;
 };
 
-type SpeciesSeed = {
-  species: string;
-  habitat: string;
-  maxCareerDays: number;
-  lifeStages: unknown;
-  ageCurve: unknown;
-  retireThreshold: number;
-  targetPoolSize: number;
-  baseRanges: unknown;
-};
-
 type ProgrammeSeed = {
   racesPerHour: number;
   classMix: unknown;
@@ -72,11 +62,8 @@ async function migrateSchema(client: Client): Promise<void> {
     const applied = new Set(
       (await client.query('SELECT version FROM public.schema_migrations')).rows.map((row) => row.version),
     );
-    const files = readdirSync(join(dbDir, 'migrations'))
-      .filter((file) => file.endsWith('.sql'))
-      .toSorted();
+    const files = pendingMigrations(readdirSync(join(dbDir, 'migrations')), applied);
     for (const file of files) {
-      if (applied.has(file)) continue;
       log.info('applying migration', { file });
       await client.query('BEGIN');
       try {
@@ -131,25 +118,8 @@ async function seed(client: Client): Promise<void> {
   const speciesSeeds: SpeciesSeed[] = JSON.parse(readShared('species.json'));
   for (const species of speciesSeeds) {
     const affinity = params.species?.[species.species] ?? {};
-    await client.query(
-      `INSERT INTO stable.species (species, max_career_days, life_stages, age_curve, surface_affinity, segment_affinity, retire_threshold, target_pool_size, base_ranges, habitat)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (species) DO UPDATE SET habitat = EXCLUDED.habitat, max_career_days = EXCLUDED.max_career_days, life_stages = EXCLUDED.life_stages,
-         age_curve = EXCLUDED.age_curve, surface_affinity = EXCLUDED.surface_affinity, segment_affinity = EXCLUDED.segment_affinity,
-         retire_threshold = EXCLUDED.retire_threshold, base_ranges = EXCLUDED.base_ranges`,
-      [
-        species.species,
-        species.maxCareerDays,
-        JSON.stringify(species.lifeStages),
-        JSON.stringify(species.ageCurve),
-        JSON.stringify(affinity.surfaceAffinity ?? {}),
-        JSON.stringify(affinity.segmentAffinity ?? {}),
-        species.retireThreshold,
-        species.targetPoolSize,
-        JSON.stringify(species.baseRanges),
-        species.habitat,
-      ],
-    );
+    const upsert = speciesUpsert(species, affinity);
+    await client.query(upsert.sql, upsert.values);
   }
   const templates: Record<string, { markets: unknown[] }> = JSON.parse(readShared('market-templates.json'));
   for (const [raceClass, definition] of Object.entries(templates)) {

@@ -28,5 +28,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-opentelemetry.workspace = true
 
+[dev-dependencies]
+ars-prop.workspace = true
+
 [lints]
 workspace = true

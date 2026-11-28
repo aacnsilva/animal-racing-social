@@ -13,6 +13,7 @@ import {
   walletStore,
 } from '../lib/app';
 import { friendlyError } from '../lib/errors';
+import { ledgerTone } from '../lib/betDisplay';
 import { fmtCountdown, fmtDateTime, fmtPoints, fmtSigned } from '../lib/format';
 import { useNow, usePaged, useStore } from '../lib/hooks';
 import type { LedgerEntry, Page } from '../lib/types';
@@ -148,7 +149,7 @@ export function WalletPage() {
                   <tr key={entry.entryId} data-testid="ledger-row" data-type={entry.type}>
                     <td className="small">{fmtDateTime(entry.createdAt)}</td>
                     <td>
-                      <span className={`chip ${entry.amount > 0 ? 'green' : 'red'}`}>
+                      <span className={`chip ${ledgerTone(entry.amount)}`}>
                         {LEDGER_LABEL[entry.type] ?? entry.type}
                       </span>
                       {entry.note && (
@@ -159,7 +160,10 @@ export function WalletPage() {
                     </td>
                     <td
                       className="right num"
-                      style={{ color: entry.amount > 0 ? 'var(--turf)' : 'var(--danger)', fontWeight: 800 }}
+                      style={{
+                        color: ledgerTone(entry.amount) === 'green' ? 'var(--turf)' : 'var(--danger)',
+                        fontWeight: 800,
+                      }}
                     >
                       {fmtSigned(entry.amount)}
                     </td>

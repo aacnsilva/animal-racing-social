@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { defaultDisplayName, uniqueSubject } from './names.ts';
 import { expect, request, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 
 export const BASE_URL = process.env.BASE_URL ?? 'http://localhost:8080';
@@ -7,9 +7,7 @@ export const ADMIN_SUBJECT = process.env.E2E_ADMIN_SUBJECT ?? 'admin1';
 export type Species = 'HORSE' | 'GIRAFFE' | 'SHARK' | 'OCTOPUS';
 export type RaceClass = 'SPRINT' | 'STANDARD' | 'ENDURANCE';
 
-export function uniqueSubject(prefix: string): string {
-  return `${prefix}-${randomUUID().slice(0, 8)}`;
-}
+export { uniqueSubject };
 
 export async function signIn(
   page: Page,
@@ -17,7 +15,7 @@ export async function signIn(
 ) {
   const provider = options.provider ?? 'google';
   const subject = options.subject ?? uniqueSubject('racer');
-  const name = options.name ?? `Racer ${subject.slice(-8)}`;
+  const name = options.name ?? defaultDisplayName(subject);
   await page.goto(options.from ?? '/');
   await page.getByTestId(`login-${provider}`).click();
   await page.waitForURL(/:9000\//);

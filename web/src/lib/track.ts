@@ -19,6 +19,21 @@ const segmentLength = (segment: Segment) =>
     ? (segment.radius ?? 0) * Math.abs(((segment.angle ?? 0) * Math.PI) / 180)
     : (segment.length ?? 0);
 
+export function gridIndices(rows: number, columns: number, winding: number): number[] {
+  const indices: number[] = [];
+  for (let row = 1; row < rows; row += 1) {
+    for (let column = 0; column < columns - 1; column += 1) {
+      const p00 = (row - 1) * columns + column;
+      const p01 = p00 + 1;
+      const p10 = row * columns + column;
+      const p11 = p10 + 1;
+      if (winding > 0) indices.push(p00, p10, p01, p01, p10, p11);
+      else indices.push(p00, p01, p10, p01, p11, p10);
+    }
+  }
+  return indices;
+}
+
 export class TrackPath {
   lapLength: number;
   lanes: number;

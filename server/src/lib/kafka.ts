@@ -123,8 +123,19 @@ function headerStrings(headers: RawHeaders | undefined): Record<string, string> 
   return result;
 }
 
+export const CONSUMER_SESSION_TIMEOUT_MS = 30_000;
+export const RETRY_BACKOFF_CAP_MS = 5000;
+
+export function retryDelayMs(attempt: number): number {
+  return Math.min(250 * 2 ** attempt, RETRY_BACKOFF_CAP_MS);
+}
+
 export async function runConsumer(options: ConsumerOptions): Promise<Consumer> {
-  const consumer = options.kafka.consumer({ groupId: options.groupId, allowAutoTopicCreation: false });
+  const consumer = options.kafka.consumer({
+    groupId: options.groupId,
+    allowAutoTopicCreation: false,
+    sessionTimeout: CONSUMER_SESSION_TIMEOUT_MS,
+  });
   await consumer.connect();
   await consumer.subscribe({ topics: options.topics, fromBeginning: options.fromBeginning ?? true });
   const attempts = options.attempts ?? 5;
@@ -169,7 +180,7 @@ export async function runConsumer(options: ConsumerOptions): Promise<Consumer> {
               ...errorFields(error),
             });
             await batch.heartbeat().catch(() => undefined);
-            await sleep(Math.min(250 * 2 ** attempt, 5000));
+            await sleep(retryDelayMs(attempt));
             await batch.heartbeat().catch(() => undefined);
           }
         }

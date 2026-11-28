@@ -4,6 +4,10 @@ export function capPoints(value: number): number {
   return Math.min(MAX_POINTS, value);
 }
 
+export function isValidStake(raw: unknown): raw is number {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1;
+}
+
 export function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }

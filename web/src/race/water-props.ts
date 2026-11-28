@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { TrackPath } from '../lib/track';
+import { gridIndices, type TrackPath } from '../lib/track';
 import { loft, type Ring } from './kit';
 
 export type PaintFn = (out: THREE.Color, p: THREE.Vector3, n: THREE.Vector3) => void;
@@ -233,7 +233,7 @@ export function trackStrip(
   const indices: number[] = [];
   const samples = track.samples(step);
   const p = { x: 0, y: 0, z: 0 };
-  samples.forEach((s, i) => {
+  samples.forEach((s) => {
     track.point(s, a, p);
     positions.push(p.x, p.y + yA, p.z);
     uvs.push(p.x * uvScale, p.z * uvScale);
@@ -241,12 +241,8 @@ export function trackStrip(
     positions.push(p.x, p.y + yB, p.z);
     uvs.push(p.x * uvScale, p.z * uvScale);
     normals.push(0, 1, 0, 0, 1, 0);
-    if (i > 0) {
-      const base = (i - 1) * 2;
-      if (track.winding > 0) indices.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
-      else indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
-    }
   });
+  indices.push(...gridIndices(samples.length, 2, track.winding));
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));

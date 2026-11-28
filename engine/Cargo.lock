@@ -72,6 +72,7 @@ name = "ars-infra"
 version = "1.0.0"
 dependencies = [
  "aes-gcm",
+ "ars-prop",
  "ars-proto",
  "axum",
  "getrandom 0.4.3",
@@ -93,6 +94,10 @@ dependencies = [
  "tracing-subscriber",
  "zstd",
 ]
+
+[[package]]
+name = "ars-prop"
+version = "1.0.0"
 
 [[package]]
 name = "ars-proto"
@@ -1008,6 +1013,7 @@ name = "odds-engine"
 version = "1.0.0"
 dependencies = [
  "ars-infra",
+ "ars-prop",
  "ars-proto",
  "axum",
  "opentelemetry",
@@ -1414,6 +1420,7 @@ name = "race-broadcaster"
 version = "1.0.0"
 dependencies = [
  "ars-infra",
+ "ars-prop",
  "ars-proto",
  "axum",
  "hex",
@@ -1432,6 +1439,7 @@ name = "race-engine"
 version = "1.0.0"
 dependencies = [
  "ars-infra",
+ "ars-prop",
  "ars-proto",
  "axum",
  "hex",
@@ -1449,6 +1457,7 @@ dependencies = [
 name = "race-engine-core"
 version = "1.0.0"
 dependencies = [
+ "ars-prop",
  "hex",
  "libm",
  "rand_chacha 0.10.0",

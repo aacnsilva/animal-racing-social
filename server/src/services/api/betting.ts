@@ -10,6 +10,7 @@ import { comboViolation } from '../../domain/combo.ts';
 import {
   combinedPrice,
   harvilleProbability,
+  isValidStake,
   MAX_POINTS,
   priceFromProbability,
   tricastPrice,
@@ -160,7 +161,7 @@ async function existingByKey(deps: Deps, userId: string, key: string) {
 }
 
 function stakeOf(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1)
+  if (!isValidStake(raw))
     throw new ApiError(
       422,
       'STAKE_OUT_OF_RANGE',
