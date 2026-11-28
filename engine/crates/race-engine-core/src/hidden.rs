@@ -8,6 +8,7 @@ const PILOT_SEED: [u8; 32] = *b"ars-race-engine-hidden-pilot-crn";
 const HIDDEN: usize = 3;
 const OBSERVED: usize = 3;
 const VARS: usize = HIDDEN + OBSERVED;
+const PAIRS: usize = VARS * (VARS + 1) / 2;
 
 pub(crate) type Posterior = [(f64, f64); HIDDEN];
 
@@ -17,7 +18,17 @@ pub(crate) const PRIOR: Posterior = [(0.0, 1.0); HIDDEN];
 struct Moments {
     n: f64,
     sum: [f64; VARS],
-    cross: [[f64; VARS]; VARS],
+    cross: [f64; PAIRS],
+}
+
+#[inline]
+const fn pair(row: usize, column: usize) -> usize {
+    let (low, high) = if row <= column {
+        (row, column)
+    } else {
+        (column, row)
+    };
+    low * VARS - low * (low + 1) / 2 + high
 }
 
 impl Default for Moments {
@@ -25,29 +36,32 @@ impl Default for Moments {
         Moments {
             n: 0.0,
             sum: [0.0; VARS],
-            cross: [[0.0; VARS]; VARS],
+            cross: [0.0; PAIRS],
         }
     }
 }
 
 impl Moments {
+    #[inline]
     fn add(&mut self, values: &[f64; VARS]) {
         self.n += 1.0;
+        let mut slot = 0;
         for (row, value) in values.iter().enumerate() {
             self.sum[row] += value;
-            for (column, other) in values.iter().enumerate() {
-                self.cross[row][column] += value * other;
+            for other in &values[row..] {
+                self.cross[slot] += value * other;
+                slot += 1;
             }
         }
     }
 
     fn merge(&mut self, other: &Moments) {
         self.n += other.n;
-        for row in 0..VARS {
-            self.sum[row] += other.sum[row];
-            for column in 0..VARS {
-                self.cross[row][column] += other.cross[row][column];
-            }
+        for (mine, theirs) in self.sum.iter_mut().zip(&other.sum) {
+            *mine += theirs;
+        }
+        for (mine, theirs) in self.cross.iter_mut().zip(&other.cross) {
+            *mine += theirs;
         }
     }
 
@@ -56,8 +70,9 @@ impl Moments {
             return None;
         }
         let mean: [f64; VARS] = std::array::from_fn(|index| self.sum[index] / self.n);
-        let cov =
-            |row: usize, column: usize| self.cross[row][column] / self.n - mean[row] * mean[column];
+        let cov = |row: usize, column: usize| {
+            self.cross[pair(row, column)] / self.n - mean[row] * mean[column]
+        };
         let mut observed = [[0.0; OBSERVED]; OBSERVED];
         for (row, line) in observed.iter_mut().enumerate() {
             for (column, cell) in line.iter_mut().enumerate() {

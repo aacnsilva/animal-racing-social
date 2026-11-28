@@ -1,4 +1,4 @@
-use rand_chacha::{ChaCha8Rng, ChaCha20Rng};
+use chacha20::{ChaCha8Rng, ChaCha20Rng};
 use rand_core::{Rng, SeedableRng};
 
 pub struct Stream<R: Rng> {

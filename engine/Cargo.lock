@@ -1449,6 +1449,7 @@ dependencies = [
 name = "race-engine-core"
 version = "1.0.0"
 dependencies = [
+ "chacha20",
  "hex",
  "libm",
  "rand_chacha 0.10.0",

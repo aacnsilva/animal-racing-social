@@ -10,6 +10,8 @@ use crate::rng::Streams;
 use crate::script::{EntrantState, EventKind, Incident, IncidentKind, TickEvent, round2};
 use crate::venue::{Track, Venue};
 
+const ROOM_SLACK: f64 = 1.0;
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedEntrant {
     pub id: String,
@@ -220,6 +222,32 @@ pub(crate) struct Runner {
     pub laps_done: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Neighbor {
+    index: usize,
+    snapshot: f64,
+    dist: f64,
+    lane: f64,
+    lane_target: f64,
+    speed: f64,
+    obstacle: bool,
+}
+
+impl Neighbor {
+    #[inline]
+    fn of(index: usize, runner: &Runner) -> Neighbor {
+        Neighbor {
+            index,
+            snapshot: runner.dist,
+            dist: runner.dist,
+            lane: runner.lane,
+            lane_target: runner.lane_target,
+            speed: runner.speed,
+            obstacle: matches!(runner.phase, Phase::Running | Phase::PulledUp),
+        }
+    }
+}
+
 pub(crate) struct Sim<'a> {
     pub race: &'a PreparedRace,
     pub runners: Vec<Runner>,
@@ -232,6 +260,8 @@ pub(crate) struct Sim<'a> {
     snapshot_dist: Vec<f64>,
     ranks: Vec<u32>,
     order: Vec<usize>,
+    field: Vec<Neighbor>,
+    cursor: usize,
     lap_crossings: Vec<(u32, f64, usize)>,
     finish_crossings: Vec<(f64, usize)>,
 }
@@ -283,6 +313,8 @@ impl<'a> Sim<'a> {
             snapshot_dist: vec![0.0; count],
             ranks: vec![0; count],
             order: (0..count).collect(),
+            field: vec![Neighbor::default(); count],
+            cursor: 0,
             lap_crossings: Vec::with_capacity(count),
             finish_crossings: Vec::with_capacity(count),
         }
@@ -479,7 +511,9 @@ impl<'a> Sim<'a> {
             }
         }
         let mut ahead = 0;
-        for &index in &self.order {
+        for (slot, &index) in self.field.iter_mut().zip(&self.order) {
+            let runner = &self.runners[index];
+            *slot = Neighbor::of(index, runner);
             self.ranks[index] = ahead + 1;
             if matches!(self.runners[index].phase, Phase::Running | Phase::Finished) {
                 ahead += 1;
@@ -501,10 +535,12 @@ impl<'a> Sim<'a> {
         let replan = self.tick.is_multiple_of(self.race.stamina.replan_ticks);
         for position in 0..count {
             let index = self.order[position];
+            self.cursor = position;
             match self.runners[index].phase {
                 Phase::Finished | Phase::NonRunner => continue,
                 Phase::PulledUp => {
                     self.coast_to_stop(index);
+                    self.refresh(position, index);
                     continue;
                 }
                 Phase::Running => {}
@@ -514,6 +550,7 @@ impl<'a> Sim<'a> {
                 continue;
             }
             self.advance_runner(index, pace_update, replan, streams);
+            self.refresh(position, index);
         }
         self.resolve_laps(streams);
         self.resolve_finishes(streams);
@@ -526,6 +563,15 @@ impl<'a> Sim<'a> {
         }
     }
 
+    #[inline]
+    fn refresh(&mut self, position: usize, index: usize) {
+        let snapshot = self.field[position].snapshot;
+        self.field[position] = Neighbor {
+            snapshot,
+            ..Neighbor::of(index, &self.runners[index])
+        };
+    }
+
     fn coast_to_stop(&mut self, index: usize) {
         let race = self.race;
         let entrant = &race.entrants[index];
@@ -533,7 +579,7 @@ impl<'a> Sim<'a> {
         let dist = self.runners[index].dist;
         let speed = (self.runners[index].speed - entrant.brake_step).max(0.0);
         let mut next = (dist + speed * race.dt).min(race.track.length - 0.5);
-        if let Some((limit, _)) = self.room_ahead(index, [lane, lane], dist) {
+        if let Some((limit, _)) = self.room_ahead([lane, lane], dist, next) {
             next = next.min(limit.max(dist));
         }
         let runner = &mut self.runners[index];
@@ -620,86 +666,133 @@ impl<'a> Sim<'a> {
     }
 
     #[inline]
-    fn is_obstacle(&self, other: usize) -> bool {
-        matches!(self.runners[other].phase, Phase::Running | Phase::PulledUp)
-    }
-
-    #[inline]
     fn overlaps(&self, left: f64, right: f64) -> bool {
         (left - right).abs() < self.race.physics.lane_clearance
     }
 
-    fn room_ahead(&self, index: usize, lanes: [f64; 2], dist: f64) -> Option<(f64, f64)> {
+    #[inline]
+    fn ahead(&self) -> impl Iterator<Item = &Neighbor> {
+        self.field[..self.cursor].iter().rev()
+    }
+
+    #[inline]
+    fn behind(&self) -> &[Neighbor] {
+        &self.field[(self.cursor + 1).min(self.field.len())..]
+    }
+
+    fn room_ahead(&self, lanes: [f64; 2], dist: f64, horizon: f64) -> Option<(f64, f64)> {
         let gap = self.race.physics.body_gap;
-        let mut room: Option<(f64, f64)> = None;
-        for (other, runner) in self.runners.iter().enumerate() {
-            if other == index
-                || !self.is_obstacle(other)
-                || runner.dist < dist
-                || !lanes.iter().any(|lane| self.overlaps(runner.lane, *lane))
+        let reach = horizon - dist + gap + ROOM_SLACK;
+        let mut room: Option<(usize, f64, f64)> = None;
+        let mut consider = |other: &Neighbor| {
+            if !other.obstacle
+                || other.dist < dist
+                || !(self.overlaps(other.lane, lanes[0]) || self.overlaps(other.lane, lanes[1]))
             {
-                continue;
+                return;
             }
-            let limit = runner.dist - gap;
-            if room.is_none_or(|(best, _)| limit < best) {
-                room = Some((limit, runner.speed));
+            let limit = other.dist - gap;
+            if room.is_none_or(|(best_index, best, _)| {
+                limit < best || (limit <= best && other.index < best_index)
+            }) {
+                room = Some((other.index, limit, other.speed));
             }
+        };
+        for other in self.ahead() {
+            if other.snapshot - dist >= reach {
+                break;
+            }
+            consider(other);
         }
-        room
+        for other in self.behind() {
+            if other.snapshot < dist {
+                break;
+            }
+            consider(other);
+        }
+        room.map(|(_, limit, speed)| (limit, speed))
     }
 
-    fn lateral_clear(&self, index: usize, lane: f64, dist: f64) -> bool {
+    fn lateral_clear(&self, lane: f64, dist: f64) -> bool {
         let gap = self.race.physics.body_gap;
-        self.runners.iter().enumerate().all(|(other, runner)| {
-            other == index
-                || !self.is_obstacle(other)
-                || (runner.dist - dist).abs() >= gap
-                || !self.overlaps(runner.lane, lane)
-        })
+        let clear = |other: &Neighbor| {
+            !other.obstacle || (other.dist - dist).abs() >= gap || !self.overlaps(other.lane, lane)
+        };
+        self.ahead()
+            .take_while(|other| other.snapshot - dist < gap)
+            .all(clear)
+            && self
+                .behind()
+                .iter()
+                .take_while(|other| other.snapshot - dist > -gap)
+                .all(clear)
     }
 
-    fn lane_free(&self, index: usize, candidate: f64, dist: f64) -> bool {
+    fn lane_free(&self, candidate: f64, dist: f64) -> bool {
         let physics = &self.race.physics;
-        self.runners.iter().enumerate().all(|(other, runner)| {
-            let gap = runner.dist - dist;
-            other == index
-                || !self.is_obstacle(other)
+        let free = |other: &Neighbor| {
+            let gap = other.dist - dist;
+            !other.obstacle
                 || gap >= physics.free_lane_ahead
                 || gap <= -physics.free_lane_behind
-                || !(self.overlaps(runner.lane, candidate)
-                    || self.overlaps(runner.lane_target, candidate))
-        })
+                || !(self.overlaps(other.lane, candidate)
+                    || self.overlaps(other.lane_target, candidate))
+        };
+        self.ahead()
+            .take_while(|other| other.snapshot - dist < physics.free_lane_ahead)
+            .all(free)
+            && self
+                .behind()
+                .iter()
+                .take_while(|other| other.snapshot - dist > -physics.free_lane_behind)
+                .all(free)
     }
 
-    fn blocker(&self, index: usize, lane: f64, dist: f64) -> Option<(usize, f64)> {
-        let mut nearest: Option<(usize, f64)> = None;
-        for (other, runner) in self.runners.iter().enumerate() {
-            let gap = runner.dist - dist;
-            if other == index
-                || !self.is_obstacle(other)
+    fn blocker(&self, lane: f64, dist: f64) -> Option<(usize, f64, f64)> {
+        let blocking_gap = self.race.physics.blocking_gap;
+        let mut nearest: Option<(usize, f64, f64)> = None;
+        let mut consider = |other: &Neighbor| {
+            let gap = other.dist - dist;
+            if !other.obstacle
                 || gap < 0.0
-                || gap >= self.race.physics.blocking_gap
-                || !self.overlaps(runner.lane, lane)
+                || gap >= blocking_gap
+                || !self.overlaps(other.lane, lane)
             {
-                continue;
+                return;
             }
-            if nearest.is_none_or(|(_, best)| gap < best) {
-                nearest = Some((other, gap));
+            if nearest.is_none_or(|(best_index, best, _)| {
+                gap < best || (gap <= best && other.index < best_index)
+            }) {
+                nearest = Some((other.index, gap, other.speed));
             }
+        };
+        for other in self.ahead() {
+            if other.snapshot - dist >= blocking_gap {
+                break;
+            }
+            consider(other);
+        }
+        for other in self.behind() {
+            if other.snapshot < dist {
+                break;
+            }
+            consider(other);
         }
         nearest
     }
 
-    fn slower_ahead(&self, index: usize, lane: f64, dist: f64, target: f64) -> bool {
-        self.runners.iter().enumerate().any(|(other, runner)| {
-            let gap = runner.dist - dist;
-            other != index
-                && self.is_obstacle(other)
-                && gap > 0.0
-                && gap < self.race.physics.blocking_gap
-                && runner.speed < target
-                && (self.overlaps(runner.lane, lane) || self.overlaps(runner.lane_target, lane))
-        })
+    fn slower_ahead(&self, lane: f64, dist: f64, target: f64) -> bool {
+        let blocking_gap = self.race.physics.blocking_gap;
+        self.ahead()
+            .take_while(|other| other.snapshot - dist < blocking_gap)
+            .any(|other| {
+                let gap = other.dist - dist;
+                other.obstacle
+                    && gap > 0.0
+                    && gap < blocking_gap
+                    && other.speed < target
+                    && (self.overlaps(other.lane, lane) || self.overlaps(other.lane_target, lane))
+            })
     }
 
     fn traffic(&mut self, index: usize, target: f64) -> f64 {
@@ -708,15 +801,15 @@ impl<'a> Sim<'a> {
         let dist = self.runners[index].dist;
         let lane_now = self.runners[index].lane;
         let settled = (self.runners[index].lane_target - lane_now).abs() < 1e-9;
-        match self.blocker(index, lane_now, dist) {
-            Some((other, gap)) if target > self.runners[other].speed => {
+        match self.blocker(lane_now, dist) {
+            Some((_, gap, other_speed)) if target > other_speed => {
                 if settled {
                     let current = self.runners[index].lane_target;
                     for candidate in [current - 1.0, current + 1.0] {
                         if candidate >= 1.0
                             && candidate <= lanes
-                            && self.lane_free(index, candidate, dist)
-                            && !self.slower_ahead(index, candidate, dist, target)
+                            && self.lane_free(candidate, dist)
+                            && !self.slower_ahead(candidate, dist, target)
                         {
                             self.runners[index].lane_target = candidate;
                             break;
@@ -724,7 +817,7 @@ impl<'a> Sim<'a> {
                     }
                 }
                 if gap < physics.follow_gap {
-                    target.min(self.runners[other].speed + physics.overtake_margin)
+                    target.min(other_speed + physics.overtake_margin)
                 } else {
                     target
                 }
@@ -732,8 +825,8 @@ impl<'a> Sim<'a> {
             _ => {
                 if settled && self.runners[index].lane_target > 1.0 {
                     let candidate = self.runners[index].lane_target - 1.0;
-                    if self.lane_free(index, candidate, dist)
-                        && !self.slower_ahead(index, candidate, dist, target)
+                    if self.lane_free(candidate, dist)
+                        && !self.slower_ahead(candidate, dist, target)
                     {
                         self.runners[index].lane_target = candidate;
                     }
@@ -749,8 +842,7 @@ impl<'a> Sim<'a> {
         let step = physics.lane_change_per_tick;
         let mut lane_next =
             lane_now + (self.runners[index].lane_target - lane_now).clamp(-step, step);
-        if lane_next.to_bits() != lane_now.to_bits() && !self.lateral_clear(index, lane_next, dist)
-        {
+        if lane_next.to_bits() != lane_now.to_bits() && !self.lateral_clear(lane_next, dist) {
             lane_next = lane_now;
         }
         let lane_factor = if radius > 0.0 {
@@ -759,7 +851,7 @@ impl<'a> Sim<'a> {
             1.0
         };
         let advance = speed * self.race.dt * lane_factor;
-        match self.room_ahead(index, [lane_now, lane_next], dist) {
+        match self.room_ahead([lane_now, lane_next], dist, dist + advance) {
             Some((limit, other_speed)) if dist + advance > limit => {
                 (lane_next, (limit - dist).max(0.0), speed.min(other_speed))
             }
