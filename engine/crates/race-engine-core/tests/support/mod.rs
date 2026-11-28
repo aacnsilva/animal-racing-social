@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
 use race_engine_core::{
-    EntrantInput, LoadedParams, Stats, Temperament, Venue, default_params, fast_rng, parse_venues,
+    EntrantInput, LoadedParams, Plan, PreparedRace, Stats, Temperament, Venue, default_params,
+    fast_rng, parse_venues, plan_race,
 };
 use rand_chacha::ChaCha8Rng;
 use rand_core::Rng;
@@ -21,6 +22,17 @@ pub fn venue(id: &str) -> Venue {
         .into_iter()
         .find(|venue| venue.id == id)
         .expect("venue exists")
+}
+
+pub fn planned_race(
+    params: &LoadedParams,
+    venue: &Venue,
+    species: &str,
+    field: &[EntrantInput],
+) -> (Plan, PreparedRace) {
+    let plan = plan_race(params, venue, species, &venue.class, field).expect("plan");
+    let race = PreparedRace::new(params, venue, species, plan.laps, field).expect("race");
+    (plan, race)
 }
 
 pub const TEMPERAMENTS: [Temperament; 4] = [
@@ -47,31 +59,17 @@ pub fn species_for(venue: &Venue) -> [&'static str; 2] {
 }
 
 pub fn typical_stats(species: &str) -> Stats {
-    match species {
-        "SHARK" => Stats {
-            velocity: 15.2,
-            stamina: 72.0,
-            acceleration: 3.0,
-            consistency: 0.82,
-        },
-        "OCTOPUS" => Stats {
-            velocity: 13.2,
-            stamina: 78.0,
-            acceleration: 3.8,
-            consistency: 0.72,
-        },
-        "GIRAFFE" => Stats {
-            velocity: 13.6,
-            stamina: 80.0,
-            acceleration: 2.6,
-            consistency: 0.74,
-        },
-        _ => Stats {
-            velocity: 15.1,
-            stamina: 74.0,
-            acceleration: 3.4,
-            consistency: 0.78,
-        },
+    let [velocity, stamina, acceleration, consistency] = match species {
+        "SHARK" => [15.2, 72.0, 3.0, 0.82],
+        "OCTOPUS" => [13.2, 78.0, 3.8, 0.72],
+        "GIRAFFE" => [13.6, 80.0, 2.6, 0.74],
+        _ => [15.1, 74.0, 3.4, 0.78],
+    };
+    Stats {
+        velocity,
+        stamina,
+        acceleration,
+        consistency,
     }
 }
 
@@ -114,6 +112,25 @@ pub fn typical_field(species: &str, count: usize) -> Vec<EntrantInput> {
                     consistency: base.consistency,
                 },
             }
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "field sizes and lanes are tiny test values"
+)]
+pub fn uniform_field(
+    species: &str,
+    temperament: impl Fn(usize) -> Temperament,
+) -> Vec<EntrantInput> {
+    (0..8)
+        .map(|index| EntrantInput {
+            entrant_id: format!("e{}", index + 1),
+            animal_id: format!("{index}"),
+            lane: index as u32 + 1,
+            temperament: temperament(index),
+            stats: typical_stats(species),
         })
         .collect()
 }

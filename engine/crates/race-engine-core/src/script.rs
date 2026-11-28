@@ -1,10 +1,11 @@
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::error::EngineError;
 use crate::inputs::Temperament;
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default, Deserialize)]
+#[serde(transparent)]
 pub struct Num(pub f64);
 
 impl Num {
@@ -33,130 +34,56 @@ impl Serialize for Num {
     }
 }
 
-impl<'de> Deserialize<'de> for Num {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Num, D::Error> {
-        f64::deserialize(deserializer).map(Num)
+keyed_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    pub enum EntrantState {
+        Running => "RUNNING",
+        Sprinting => "SPRINTING",
+        Tired => "TIRED",
+        Stumbled => "STUMBLED",
+        Dnf => "DNF",
+        Finished => "FINISHED",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum EntrantState {
-    Running,
-    Sprinting,
-    Tired,
-    Stumbled,
-    Dnf,
-    Finished,
-}
-
-impl EntrantState {
-    pub fn key(self) -> &'static str {
-        match self {
-            EntrantState::Running => "RUNNING",
-            EntrantState::Sprinting => "SPRINTING",
-            EntrantState::Tired => "TIRED",
-            EntrantState::Stumbled => "STUMBLED",
-            EntrantState::Dnf => "DNF",
-            EntrantState::Finished => "FINISHED",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<EntrantState> {
-        match text {
-            "RUNNING" => Some(EntrantState::Running),
-            "SPRINTING" => Some(EntrantState::Sprinting),
-            "TIRED" => Some(EntrantState::Tired),
-            "STUMBLED" => Some(EntrantState::Stumbled),
-            "DNF" => Some(EntrantState::Dnf),
-            "FINISHED" => Some(EntrantState::Finished),
-            _ => None,
-        }
+keyed_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    pub enum EventKind {
+        Overtake => "OVERTAKE",
+        Stumble => "STUMBLE",
+        Sprint => "SPRINT",
+        Lap => "LAP",
+        Finish => "FINISH",
+        FalseStart => "FALSE_START",
+        RefusedToRun => "REFUSED_TO_RUN",
+        PulledUp => "PULLED_UP",
+        PhotoFinish => "PHOTO_FINISH",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum EventKind {
-    Overtake,
-    Stumble,
-    Sprint,
-    Lap,
-    Finish,
-    FalseStart,
-    RefusedToRun,
-    PulledUp,
-    PhotoFinish,
-}
-
-impl EventKind {
-    pub fn key(self) -> &'static str {
-        match self {
-            EventKind::Overtake => "OVERTAKE",
-            EventKind::Stumble => "STUMBLE",
-            EventKind::Sprint => "SPRINT",
-            EventKind::Lap => "LAP",
-            EventKind::Finish => "FINISH",
-            EventKind::FalseStart => "FALSE_START",
-            EventKind::RefusedToRun => "REFUSED_TO_RUN",
-            EventKind::PulledUp => "PULLED_UP",
-            EventKind::PhotoFinish => "PHOTO_FINISH",
-        }
-    }
-
-    pub fn is_incident(self) -> bool {
-        matches!(
-            self,
-            EventKind::Stumble
-                | EventKind::FalseStart
-                | EventKind::RefusedToRun
-                | EventKind::PulledUp
-                | EventKind::PhotoFinish
-        )
+keyed_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    pub enum IncidentKind {
+        Stumble => "STUMBLE",
+        FalseStart => "FALSE_START",
+        RefusedToRun => "REFUSED_TO_RUN",
+        PulledUp => "PULLED_UP",
+        Disqualified => "DISQUALIFIED",
+        PhotoFinish => "PHOTO_FINISH",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum IncidentKind {
-    Stumble,
-    FalseStart,
-    RefusedToRun,
-    PulledUp,
-    Disqualified,
-    PhotoFinish,
-}
-
-impl IncidentKind {
-    pub fn key(self) -> &'static str {
-        match self {
-            IncidentKind::Stumble => "STUMBLE",
-            IncidentKind::FalseStart => "FALSE_START",
-            IncidentKind::RefusedToRun => "REFUSED_TO_RUN",
-            IncidentKind::PulledUp => "PULLED_UP",
-            IncidentKind::Disqualified => "DISQUALIFIED",
-            IncidentKind::PhotoFinish => "PHOTO_FINISH",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ResultStatus {
-    Finished,
-    Disqualified,
-    Dnf,
-    NonRunner,
-}
-
-impl ResultStatus {
-    pub fn key(self) -> &'static str {
-        match self {
-            ResultStatus::Finished => "FINISHED",
-            ResultStatus::Disqualified => "DISQUALIFIED",
-            ResultStatus::Dnf => "DNF",
-            ResultStatus::NonRunner => "NON_RUNNER",
-        }
+keyed_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    pub enum ResultStatus {
+        Finished => "FINISHED",
+        Disqualified => "DISQUALIFIED",
+        Dnf => "DNF",
+        NonRunner => "NON_RUNNER",
     }
 }
 

@@ -66,18 +66,7 @@ export function TrackMap({
     const arrowPoint = track.point(venue.lapLength * 0.06, track.outerOffset() + (mini ? 6 : 5));
     const [ax, ay] = project(arrowPoint.x, arrowPoint.z);
     const angle = (Math.atan2(arrowFrame.tz, arrowFrame.tx) * 180) / Math.PI;
-    const strokeScale = scale;
-    return {
-      width,
-      height,
-      surface,
-      lanes,
-      overlays,
-      finish,
-      arrow: { x: ax, y: ay, angle },
-      strokeScale,
-      hasHills: track.maxY > 0.05,
-    };
+    return { width, height, surface, lanes, overlays, finish, arrow: { x: ax, y: ay, angle } };
   }, [venue.segments, venue.lapLength, venue.lanes, mini]);
   const colors = surfaceColors(venue.surface);
   return (
@@ -103,25 +92,19 @@ export function TrackMap({
           opacity={0.95}
         />
       ))}
-      <line
-        x1={geometry.finish[0][0]}
-        y1={geometry.finish[0][1]}
-        x2={geometry.finish[1][0]}
-        y2={geometry.finish[1][1]}
-        stroke="#fff"
-        strokeWidth={mini ? 2.5 : 4}
-        strokeDasharray={mini ? '2 2' : '3 3'}
-      />
-      <line
-        x1={geometry.finish[0][0]}
-        y1={geometry.finish[0][1]}
-        x2={geometry.finish[1][0]}
-        y2={geometry.finish[1][1]}
-        stroke="#111"
-        strokeWidth={mini ? 2.5 : 4}
-        strokeDasharray={mini ? '2 2' : '3 3'}
-        strokeDashoffset={mini ? 2 : 3}
-      />
+      {['#fff', '#111'].map((stroke, index) => (
+        <line
+          key={stroke}
+          x1={geometry.finish[0][0]}
+          y1={geometry.finish[0][1]}
+          x2={geometry.finish[1][0]}
+          y2={geometry.finish[1][1]}
+          stroke={stroke}
+          strokeWidth={mini ? 2.5 : 4}
+          strokeDasharray={mini ? '2 2' : '3 3'}
+          strokeDashoffset={index * (mini ? 2 : 3)}
+        />
+      ))}
       <g
         transform={`translate(${geometry.arrow.x.toFixed(1)} ${geometry.arrow.y.toFixed(1)}) rotate(${geometry.arrow.angle.toFixed(1)})`}
       >

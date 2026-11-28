@@ -1,8 +1,8 @@
 import * as THREE from 'three';
-import { pixelTexture, tileFbm, triplanarDetail } from '../kit';
+import { memo, pixelTexture, tileFbm, triplanarDetail, type Paint } from '../kit';
 import { addJockey } from './jockey';
-import { buildQuadruped, type BuildContext, type NamedRing, type QuadSpec } from './quadruped';
-import { atlasCell, BLANK_UV, laneIndex, type AnimalRig } from './rig';
+import { buildQuadruped, type QuadSpec } from './quadruped';
+import { atlasCell, BLANK_UV, laneIndex, type AnimalRig, type NamedRing, type RigBuilder } from './rig';
 
 type Coat = {
   body: string;
@@ -27,25 +27,17 @@ const COATS: Coat[] = [
   { body: '#84502b', points: '#1c1613', mane: '#1c1613', muzzle: '#2b1e17', socks: [0, 1, 0, 0], blaze: 0, dapple: 0 },
 ];
 
-let coatDetail: THREE.Texture | null = null;
-let dappleDetail: THREE.Texture | null = null;
-
-function coatTexture(dapple: boolean): THREE.Texture {
-  if (dapple && dappleDetail) return dappleDetail;
-  if (!dapple && coatDetail) return coatDetail;
+const coatTexture = memo((dapple: boolean) => {
   const size = 256;
   const fine = tileFbm(size, 16, 4, 11);
   const broad = tileFbm(size, 3, 3, 23);
   const spots = tileFbm(size, 14, 2, 41);
-  const texture = pixelTexture(size, (_, __, i) => {
+  return pixelTexture(size, (_, __, i) => {
     let value = 0.9 + fine[i] * 0.12 + broad[i] * 0.1;
     if (dapple) value *= 0.9 + 0.16 * Math.min(1, Math.max(0, (spots[i] - 0.38) * 5));
     return [value, value, value];
   });
-  if (dapple) dappleDetail = texture;
-  else coatDetail = texture;
-  return texture;
-}
+});
 
 const HOOF = new THREE.Color('#231d19');
 const WHITE = new THREE.Color('#ece7df');
@@ -71,13 +63,13 @@ export function buildHorse(laneHex: string): AnimalRig {
     };
   };
 
-  const shade: NonNullable<Parameters<BuildContext['loft']>[1]>['paint'] = (out, angle) => {
+  const shade: Paint = (out, angle) => {
     const s = Math.sin(angle);
     if (s < -0.2) out.lerp(under, Math.min(1, (-0.2 - s) * 1.6));
   };
 
-  const build = (ctx: BuildContext) => {
-    ctx.coat.push(
+  const build = (ctx: RigBuilder) => {
+    ctx.skin.push(
       ctx.loft(
         [
           { p: [0, 1.27, -0.82], rx: 0.04, ry: 0.04, w: 'pelvis' },
@@ -105,7 +97,7 @@ export function buildHorse(laneHex: string): AnimalRig {
       ),
     );
     const blazeWidth = coat.blaze ? 0.5 : 0;
-    ctx.coat.push(
+    ctx.skin.push(
       ctx.loft(
         [
           { p: [0, 1.93, 1.08], rx: 0.07, ry: 0.07, w: 'head' },
@@ -137,8 +129,8 @@ export function buildHorse(laneHex: string): AnimalRig {
       ],
       { color: bodyColor, ref: [0, 0, 1], segments: 6, sub: 2 },
     );
-    ctx.both(ctx.coat, ear);
-    ctx.coat.push(
+    ctx.both(ctx.skin, ear);
+    ctx.skin.push(
       ctx.loft(
         [
           { p: [0, 1.52, 0.42], rx: 0.012, ry: 0.012, w: 'chest' },
@@ -173,7 +165,7 @@ export function buildHorse(laneHex: string): AnimalRig {
     strands.forEach(([dx, dz, length, width, flare], i) => {
       const tone = mane.clone().multiplyScalar(0.8 + (i % 3) * 0.2);
       const bottom = 1.16 - 0.84 * length;
-      ctx.coat.push(
+      ctx.skin.push(
         ctx.loft(
           [
             { p: [dx * 0.4, 1.2, -0.89 + dz], rx: width * 0.6, ry: width * 0.6, w: 'tail0' },
@@ -191,7 +183,7 @@ export function buildHorse(laneHex: string): AnimalRig {
         ),
       );
     });
-    ctx.coat.push(
+    ctx.skin.push(
       ctx.loft(
         [
           { p: [0, 1.3, -0.79], rx: 0.02, ry: 0.02, w: 'pelvis' },

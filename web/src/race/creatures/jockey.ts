@@ -1,10 +1,9 @@
 import * as THREE from 'three';
 import { LANE_COLORS, LANE_TEXT } from '../../lib/track';
 import type { Vec3 } from '../kit';
-import type { BuildContext, NamedLoftOptions, NamedRing } from './quadruped';
-import { BLANK_UV } from './rig';
+import { BLANK_UV, type NamedLoftOptions, type NamedRing, type RigBuilder } from './rig';
 
-export type JockeySpec = {
+type JockeySpec = {
   seat: [number, number];
   scale: number;
   footX: number;
@@ -17,7 +16,7 @@ export type JockeySpec = {
 
 const SKIN = ['#e7c19b', '#c68a5e', '#8d5a3b', '#f1d2b6', '#a56e45'];
 
-export function addJockey(ctx: BuildContext, spec: JockeySpec): void {
+export function addJockey(ctx: RigBuilder, spec: JockeySpec): void {
   const [sy, sz] = spec.seat;
   const k = spec.scale;
   const at = (x: number, y: number, z: number): Vec3 => [x * k, sy + y * k, sz + z * k];

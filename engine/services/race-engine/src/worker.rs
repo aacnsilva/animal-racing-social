@@ -1,16 +1,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ars_infra::convert::{ENTRANT_COLUMNS, entrant_from_row, entrants_from_proto};
-use ars_infra::kafka::{Producer, RACE_COMMANDS, RACE_LIFECYCLE};
+use ars_infra::convert::{entrant_from_row, entrants_from_proto, race_entrant_rows};
+use ars_infra::kafka::{Producer, RACE_COMMANDS, RACE_LIFECYCLE, consume};
 use ars_infra::sealing::{Keyring, compress};
+use ars_infra::telemetry::metrics::record_class;
 use ars_infra::{Context, Res};
 use ars_proto::envelope::Payload;
 use ars_proto::{GenerateScript, ScriptFailed, ScriptSealed};
+use opentelemetry::KeyValue;
 use race_engine_core::{EntrantInput, LoadedParams, RaceInputs, Venue, simulate};
-use rdkafka::Message;
-use rdkafka::consumer::{CommitMode, Consumer};
-use rdkafka::message::BorrowedMessage;
 use tracing::Instrument;
 use tracing::field::Empty;
 
@@ -42,62 +41,32 @@ pub async fn run(
     keyring: Keyring,
     brokers: &str,
 ) -> Res<()> {
-    let consumer = ars_infra::kafka::consumer(brokers, GROUP, &[RACE_COMMANDS], "earliest")?;
-    tracing::info!("consuming race.commands as group race-engine");
-    loop {
-        let message = match consumer.recv().await {
-            Ok(message) => message,
-            Err(err) => {
-                tracing::warn!("kafka receive error: {err}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+    consume(
+        brokers,
+        GROUP,
+        &[RACE_COMMANDS],
+        "earliest",
+        true,
+        async |message, envelope| {
+            let Some(Payload::GenerateScript(command)) = &envelope.payload else {
+                return true;
+            };
+            let span = ars_infra::kafka::process_span(GROUP, message, &envelope);
+            span.record("ars.flow", "race-scheduling");
+            let ok = handle_with_retry(&state, &producer, &keyring, command)
+                .instrument(span.clone())
+                .await;
+            if !ok {
+                span.record("otel.status_code", "error");
             }
-        };
-        let started = Instant::now();
-        let (event_type, ok) = process(&state, &producer, &keyring, &message).await;
-        ars_infra::kafka::record_processed(
-            GROUP,
-            message.topic(),
-            event_type,
-            ok,
-            started.elapsed(),
-        );
-        if let Err(err) = consumer.store_offset_from_message(&message) {
-            tracing::warn!("store offset failed: {err}");
-        }
-        let _ = consumer.commit_consumer_state(CommitMode::Async);
-    }
+            ok
+        },
+    )
+    .await
 }
 
-async fn process(
-    state: &AppState,
-    producer: &Producer,
-    keyring: &Keyring,
-    message: &BorrowedMessage<'_>,
-) -> (&'static str, bool) {
-    let Some(bytes) = message.payload() else {
-        return ("unknown", false);
-    };
-    let envelope = match ars_infra::envelope::decode(bytes) {
-        Ok(envelope) => envelope,
-        Err(err) => {
-            tracing::warn!("skipping undecodable race.commands message: {err}");
-            return ("unknown", false);
-        }
-    };
-    let event_type = ars_infra::envelope::event_type(&envelope);
-    let Some(Payload::GenerateScript(command)) = &envelope.payload else {
-        return (event_type, true);
-    };
-    let span = ars_infra::kafka::process_span(GROUP, message, &envelope);
-    span.record("ars.flow", "race-scheduling");
-    let ok = handle_with_retry(state, producer, keyring, command)
-        .instrument(span.clone())
-        .await;
-    if !ok {
-        span.record("otel.status_code", "error");
-    }
-    (event_type, ok)
+fn script_outcome(outcome: &'static str) {
+    crate::SCRIPTS.add(1, &[KeyValue::new("outcome", outcome)]);
 }
 
 async fn handle_with_retry(
@@ -111,7 +80,7 @@ async fn handle_with_retry(
     loop {
         match generate(state, producer, keyring, command).await {
             Ok(outcome) => {
-                crate::metrics::script(outcome);
+                script_outcome(outcome);
                 return true;
             }
             Err(Failure::Permanent(reason)) if reason == "RACE_NOT_FOUND" => {
@@ -125,21 +94,15 @@ async fn handle_with_retry(
                     reason: reason.clone(),
                 });
                 let key = race_id.to_string();
-                loop {
-                    match producer
-                        .publish_payload(RACE_LIFECYCLE, &key, failed.clone())
-                        .await
-                    {
-                        Ok(()) => {
-                            crate::metrics::script("failed");
-                            return false;
-                        }
-                        Err(err) => {
-                            tracing::warn!(raceId = %race_id, "{err}");
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
+                while let Err(err) = producer
+                    .publish_payload(RACE_LIFECYCLE, &key, failed.clone())
+                    .await
+                {
+                    tracing::warn!(raceId = %race_id, "{err}");
+                    tokio::time::sleep(delay).await;
                 }
+                script_outcome("failed");
+                return false;
             }
             Err(Failure::Transient(reason)) => {
                 tracing::warn!(raceId = %race_id, reason = %reason, "race {race_id} script generation retrying: {reason}");
@@ -162,10 +125,7 @@ struct RaceRow {
     script_hash: Option<Vec<u8>>,
 }
 
-async fn load_race(
-    client: &tokio_postgres::Client,
-    race_id: i64,
-) -> Result<Option<RaceRow>, String> {
+async fn load_race(client: &tokio_postgres::Client, race_id: i64) -> Result<RaceRow, Failure> {
     let row = client
         .query_opt(
             "SELECT status, species, venue_id, venue_version, laps, engine_version, seed_hash, script_hash, race_class
@@ -173,8 +133,10 @@ async fn load_race(
             &[&race_id],
         )
         .await
-        .context("load race")?;
-    Ok(row.map(|row| RaceRow {
+        .context("load race")
+        .map_err(Failure::Transient)?
+        .ok_or_else(|| Failure::Permanent("RACE_NOT_FOUND".into()))?;
+    Ok(RaceRow {
         status: row.get(0),
         species: row.get(1),
         venue_id: row.get(2),
@@ -184,7 +146,7 @@ async fn load_race(
         seed_hash: row.get(6),
         script_hash: row.get(7),
         race_class: row.get(8),
-    }))
+    })
 }
 
 async fn publish_sealed(
@@ -206,6 +168,25 @@ async fn publish_sealed(
         .map_err(Failure::Transient)
 }
 
+async fn republish_if_sealed(
+    producer: &Producer,
+    race_id: i64,
+    race: &RaceRow,
+) -> Result<bool, Failure> {
+    let (Some(seed_hash), Some(script_hash)) = (&race.seed_hash, &race.script_hash) else {
+        return Ok(false);
+    };
+    publish_sealed(
+        producer,
+        race_id,
+        &race.engine_version,
+        seed_hash,
+        script_hash,
+    )
+    .await?;
+    Ok(true)
+}
+
 struct Sealed {
     seed_hash: Vec<u8>,
     script_hash: Vec<u8>,
@@ -213,31 +194,29 @@ struct Sealed {
 }
 
 fn input_mismatches(command: &GenerateScript, race: &RaceRow) -> Vec<String> {
-    let mut mismatches = Vec::new();
-    if !command.venue_id.is_empty() && command.venue_id != race.venue_id {
-        mismatches.push(format!("venueId {} != {}", command.venue_id, race.venue_id));
-    }
-    if command.venue_version != 0
-        && i64::from(command.venue_version) != i64::from(race.venue_version)
-    {
-        mismatches.push(format!(
-            "venueVersion {} != {}",
-            command.venue_version, race.venue_version
-        ));
-    }
-    if command.laps != 0 && i64::from(command.laps) != i64::from(race.laps) {
-        mismatches.push(format!("laps {} != {}", command.laps, race.laps));
-    }
-    if !command.engine_version.is_empty() && command.engine_version != race.engine_version {
-        mismatches.push(format!(
-            "engineVersion {} != {}",
-            command.engine_version, race.engine_version
-        ));
-    }
-    if !command.species.is_empty() && command.species != race.species {
-        mismatches.push(format!("species {} != {}", command.species, race.species));
-    }
-    mismatches
+    let text = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let number = |value: u32| (value != 0).then(|| value.to_string());
+    [
+        ("venueId", text(&command.venue_id), race.venue_id.clone()),
+        (
+            "venueVersion",
+            number(command.venue_version),
+            race.venue_version.to_string(),
+        ),
+        ("laps", number(command.laps), race.laps.to_string()),
+        (
+            "engineVersion",
+            text(&command.engine_version),
+            race.engine_version.clone(),
+        ),
+        ("species", text(&command.species), race.species.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(name, requested, stored)| {
+        let requested = requested.filter(|requested| *requested != stored)?;
+        Some(format!("{name} {requested} != {stored}"))
+    })
+    .collect()
 }
 
 async fn load_entrants(
@@ -245,20 +224,17 @@ async fn load_entrants(
     race_id: i64,
     command: &GenerateScript,
 ) -> Result<Vec<EntrantInput>, Failure> {
-    if command.entrants.is_empty() {
-        let rows = conn
-            .query(&format!("SELECT {ENTRANT_COLUMNS} FROM racing.race_entrants WHERE race_id = $1 ORDER BY entrant_id"), &[&race_id])
+    let entrants = if command.entrants.is_empty() {
+        race_entrant_rows(conn, race_id)
             .await
-            .context("load entrants")
-            .map_err(Failure::Transient)?;
-        rows.iter()
+            .map_err(Failure::Transient)?
+            .iter()
             .map(entrant_from_row)
-            .collect::<Res<Vec<_>>>()
-            .map_err(|err| Failure::Permanent(format!("ENTRANTS_INVALID {err}")))
+            .collect()
     } else {
         entrants_from_proto(&command.entrants)
-            .map_err(|err| Failure::Permanent(format!("ENTRANTS_INVALID {err}")))
-    }
+    };
+    entrants.map_err(|err| Failure::Permanent(format!("ENTRANTS_INVALID {err}")))
 }
 
 async fn generate(
@@ -269,21 +245,11 @@ async fn generate(
 ) -> Result<&'static str, Failure> {
     let race_id = command.race_id;
     let mut conn = state.db.acquire().await.map_err(Failure::Transient)?;
-    let race = load_race(&conn, race_id)
-        .await
-        .map_err(Failure::Transient)?
-        .ok_or_else(|| Failure::Permanent("RACE_NOT_FOUND".into()))?;
+    let race = load_race(&conn, race_id).await?;
     tracing::Span::current().record("race_class", race.race_class.as_str());
-    if let (Some(seed_hash), Some(script_hash)) = (&race.seed_hash, &race.script_hash) {
+    if race.seed_hash.is_some() && race.script_hash.is_some() {
         tracing::info!(raceId = %race_id, "race {race_id} already sealed; re-publishing ScriptSealed");
-        publish_sealed(
-            producer,
-            race_id,
-            &race.engine_version,
-            seed_hash,
-            script_hash,
-        )
-        .await?;
+        republish_if_sealed(producer, race_id, &race).await?;
         return Ok("republished");
     }
     if race.status == "CANCELLED" {
@@ -325,28 +291,17 @@ async fn generate(
     )
     .await?;
     let Some(sealed) = sealed else {
-        let race = load_race(&conn, race_id)
-            .await
-            .map_err(Failure::Transient)?
-            .ok_or_else(|| Failure::Permanent("RACE_NOT_FOUND".into()))?;
-        return match (&race.seed_hash, &race.script_hash) {
-            (Some(seed_hash), Some(script_hash)) => {
-                publish_sealed(
-                    producer,
-                    race_id,
-                    &race.engine_version,
-                    seed_hash,
-                    script_hash,
-                )
-                .await?;
-                Ok("republished")
-            }
-            _ => Err(Failure::Transient(
+        let race = load_race(&conn, race_id).await?;
+        return if republish_if_sealed(producer, race_id, &race).await? {
+            Ok("republished")
+        } else {
+            Err(Failure::Transient(
                 "race hashes changed concurrently".into(),
-            )),
+            ))
         };
     };
-    crate::metrics::seal_duration(&race.race_class, started.elapsed());
+    let elapsed = started.elapsed().as_secs_f64();
+    record_class(&crate::SEAL_DURATION, &race.race_class, elapsed);
     drop(conn);
     tracing::info!(
         raceId = %race_id,
@@ -392,38 +347,33 @@ async fn seal(
         hex::decode(&sealed.script_hash).map_err(|err| Failure::Permanent(err.to_string()))?;
     let script_bytes = i32::try_from(sealed.json.len())
         .map_err(|_| Failure::Permanent("SCRIPT_TOO_LARGE".into()))?;
-    let transaction = client
-        .transaction()
-        .await
-        .context("begin")
-        .map_err(Failure::Transient)?;
-    let updated = transaction
-        .execute(
-            "UPDATE racing.races SET seed_hash = $2, script_hash = $3
-             WHERE race_id = $1 AND seed_hash IS NULL AND script_hash IS NULL",
-            &[&race_id, &seed_hash, &script_hash],
-        )
-        .await
-        .context("set hashes")
-        .map_err(Failure::Transient)?;
-    if updated == 0 {
-        return Ok(None);
+    let stored: Res<bool> = async {
+        let transaction = client.transaction().await.context("begin")?;
+        let updated = transaction
+            .execute(
+                "UPDATE racing.races SET seed_hash = $2, script_hash = $3
+                 WHERE race_id = $1 AND seed_hash IS NULL AND script_hash IS NULL",
+                &[&race_id, &seed_hash, &script_hash],
+            )
+            .await
+            .context("set hashes")?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "INSERT INTO sealed.race_scripts (race_id, key_id, seed_ciphertext, script_ciphertext, script_bytes)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&race_id, &keyring.current_id(), &seed_ciphertext, &script_ciphertext, &script_bytes],
+            )
+            .await
+            .context("insert sealed script")?;
+        transaction.commit().await.context("commit seal")?;
+        Ok(true)
     }
-    transaction
-        .execute(
-            "INSERT INTO sealed.race_scripts (race_id, key_id, seed_ciphertext, script_ciphertext, script_bytes)
-             VALUES ($1, $2, $3, $4, $5)",
-            &[&race_id, &keyring.current_id(), &seed_ciphertext, &script_ciphertext, &script_bytes],
-        )
-        .await
-        .context("insert sealed script")
-        .map_err(Failure::Transient)?;
-    transaction
-        .commit()
-        .await
-        .context("commit seal")
-        .map_err(Failure::Transient)?;
-    Ok(Some(Sealed {
+    .await;
+    let stored = stored.map_err(Failure::Transient)?;
+    Ok(stored.then_some(Sealed {
         seed_hash,
         script_hash,
         script_hash_hex: sealed.script_hash,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Avatar, Loading, Medal, ProviderIcon, SignInPrompt, TIER_LABEL, TIER_PLACE } from '../components/ui';
+import { Avatar, Loading, Medal, PageHead, ProviderIcon, SignInPrompt, TIER_LABEL, TIER_PLACE } from '../components/ui';
 import { api, ApiError, setSessionUser, useSession } from '../lib/api';
 import { toast } from '../lib/app';
 import { friendlyError } from '../lib/errors';
@@ -74,17 +74,16 @@ export function ProfilePage() {
 
   return (
     <div className="stack" style={{ gap: 16, maxWidth: 820 }}>
-      <div className="page-head" style={{ marginBottom: 0 }}>
-        <div>
-          <div className="eyebrow">Account</div>
-          <h1 className="row">
+      <PageHead
+        flush
+        eyebrow="Account"
+        title={
+          <>
             <Avatar name={user.displayName} url={user.avatarUrl} frame={user.frame} size="lg" /> {user.displayName}
-          </h1>
-          <p>
-            Racer since {fmtDateTime(user.createdAt)} · {user.role === 'ADMIN' ? 'Administrator' : 'Player'}
-          </p>
-        </div>
-      </div>
+          </>
+        }
+        text={`Racer since ${fmtDateTime(user.createdAt)} · ${user.role === 'ADMIN' ? 'Administrator' : 'Player'}`}
+      />
       {user.frame && <PodiumBanner frame={user.frame} />}
       {user.podiums && user.podiums.length > 0 && <TrophyCase podiums={user.podiums} />}
       <section className="card stack">

@@ -1,48 +1,25 @@
 import * as THREE from 'three';
 import type { EntrantState } from '../../lib/types';
-import { ball, pixelTexture, tileFbm, tileNoise, type Vec3 } from '../kit';
-import {
-  AquaticBuilder,
-  aquaticSkin,
-  chainWeights,
-  Profile,
-  quatAbout,
-  type NamedRing,
-  type Section,
-} from './aquaticKit';
-import { addMermaid, mermaidMaterial } from './mermaid';
-import {
-  addEffects,
-  atlasCell,
-  BLANK_UV,
-  frac,
-  gearAtlas,
-  laneIndex,
-  mix,
-  smooth,
-  stateTint,
-  type AnimalRig,
-} from './rig';
+import { ball, pixelTexture, tileFbm, tileNoise, type Vec3, triplanarDetail, lazy } from '../kit';
+import { chainWeights, Profile, quatAbout, type Section } from './aquaticKit';
+import { addSaddle, mermaidMaterial } from './mermaid';
+import { frac, laneIndex, mix, smooth, Vitals, type AnimalRig, RigBuilder, type NamedRing } from './rig';
 
-let mottle: THREE.Texture | null = null;
-let papillae: THREE.Texture | null = null;
-
-function skinTextures(): [THREE.Texture, THREE.Texture] {
-  if (mottle && papillae) return [mottle, papillae];
+const skinTextures = lazy(() => {
   const size = 256;
   const blotch = tileFbm(size, 5, 3, 3);
   const web = tileFbm(size, 11, 2, 19);
   const fine = tileFbm(size, 28, 2, 31);
   const dots = tileNoise(size, 18, 53);
   const bumps = tileNoise(size, 22, 71);
-  mottle = pixelTexture(size, (_, __, i) => {
+  const mottle = pixelTexture(size, (_, __, i) => {
     const dark = smooth(0.38, 0.62, blotch[i]);
     let value = 0.72 + 0.2 * dark + 0.08 * fine[i];
     value *= 0.86 + 0.14 * smooth(0.3, 0.5, Math.abs(web[i] - 0.5) * 2 + 0.2);
     const spot = smooth(0.74, 0.82, dots[i]);
     return [value + spot * 0.2, value + spot * 0.19, value + spot * 0.16];
   });
-  papillae = pixelTexture(
+  const papillae = pixelTexture(
     size,
     (_, __, i) => {
       const value = 0.35 * fine[i] + 0.65 * smooth(0.45, 0.8, bumps[i]);
@@ -51,7 +28,7 @@ function skinTextures(): [THREE.Texture, THREE.Texture] {
     false,
   );
   return [mottle, papillae];
-}
+});
 
 const ARMS = 8;
 const ARM_BONES = 6;
@@ -111,7 +88,7 @@ export function buildOctopus(laneHex: string): AnimalRig {
     { z: 1.36, y: 1.23, rx: 0.012, ry: 0.012 },
   ];
   const profile = new Profile(sections);
-  const b = new AquaticBuilder();
+  const b = new RigBuilder();
   b.addBone('body', '', [0, 1.2, 0.1]);
   b.addBone('mantle', 'body', [0, 1.23, 0.3]);
 
@@ -234,54 +211,18 @@ export function buildOctopus(laneHex: string): AnimalRig {
     });
   }
 
-  const blank = { uvRect: BLANK_UV };
-  const leather = '#2a1a12';
-  b.gear.push(
-    b.loft(
-      [0.6, 0.74, 0.88, 1.02].map((z) => profile.ring(z, 0.012, 'mantle')),
-      { color: '#ffffff', uvRect: atlasCell(index), segments: 18, sub: 3, arc: [-0.25, Math.PI + 0.25] },
-    ),
-  );
-  for (const [z0, z1] of [
-    [0.56, 0.62],
-    [1.0, 1.045],
-  ]) {
-    b.gear.push(
-      b.loft([profile.ring(z0, 0.018, 'mantle'), profile.ring(z1, 0.018, 'mantle')], {
-        color: leather,
-        ...blank,
-        segments: 20,
-        sub: 1,
-        capStart: false,
-        capEnd: false,
-      }),
-    );
-  }
-  const handleZ = 0.59;
-  const crest = profile.at(handleZ);
-  const handleY = crest.y + crest.ry + 0.012;
-  b.gear.push(
-    b.loft(
-      [
-        { p: [-0.085, handleY - 0.02, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [-0.075, handleY + 0.06, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [0, handleY + 0.085, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [0.075, handleY + 0.06, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [0.085, handleY - 0.02, handleZ], rx: 0.013, ry: 0.013 },
-      ],
-      { color: '#d6d9dd', ...blank, ref: [0, 0, 1], segments: 6, sub: 3, weights: 'mantle' },
-    ),
-  );
-
-  const seatZ = 0.25;
-  const seatAt = profile.at(seatZ);
-  const seatY = seatAt.y + seatAt.ry + 0.085;
-  const pose = addMermaid(b, {
-    parent: 'body',
-    seat: [0, seatY, seatZ],
+  const pose = addSaddle(b, profile, {
+    weights: () => 'mantle',
+    cloth: [0.6, 0.74, 0.88, 1.02],
+    arc: 0.25,
+    straps: [
+      [0.56, 0.62],
+      [1.0, 1.045],
+    ],
+    handleZ: 0.59,
+    seatZ: 0.25,
     lean: 0.38,
-    hand: [0.07, handleY + 0.07, handleZ - 0.005],
-    tail: [
+    tail: (seatY) => [
       [0, seatY + 0.0, 0.02],
       [0, seatY + 0.02, -0.2],
       [0, seatY + 0.06, -0.42],
@@ -301,40 +242,20 @@ export function buildOctopus(laneHex: string): AnimalRig {
     clearcoat: 0.7,
     clearcoatRoughness: 0.22,
   });
-  aquaticSkin(skinMaterial, { map, scale: 1.5, bump, bumpScale: 2.6, bumpStrength: 0.006 });
-  const gearMaterial = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: gearAtlas(),
-    roughness: 0.62,
-    side: THREE.DoubleSide,
-  });
-  const riderMaterial = mermaidMaterial();
-  const mesh = b.build([skinMaterial, gearMaterial, riderMaterial]);
-  const root = new THREE.Group();
-  root.add(mesh);
+  triplanarDetail(skinMaterial, { map, top: 'zx', scale: 1.5, bump, bumpScale: 2.6, bumpStrength: 0.006 });
+  const root = b.build(skinMaterial, mermaidMaterial());
 
   const bodyBone = b.bone('body');
   const mantle = b.bone('mantle');
   const restY = bodyBone.position.y;
   const restZ = bodyBone.position.z;
-  const effects = addEffects(root, bodyBone, lane, 2.8, 1.05);
-  const tint = stateTint([skinMaterial, gearMaterial, riderMaterial]);
+  const vitals = new Vitals(root, bodyBone, lane, 2.8, b.materials, { ringRadius: 1.05 });
   const q = new THREE.Quaternion();
   let cycle = frac(seed);
-  let pace = 0;
-  let wobble = 0;
-  let weary = 0;
-  let glory = 0;
-  let limp = 0;
 
   const update = (state: EntrantState, speed: number, dt: number, time: number) => {
-    const target = state === 'DNF' ? 0 : speed;
-    pace += (target - pace) * Math.min(1, dt * 6);
-    const v = pace;
-    wobble += ((state === 'STUMBLED' ? 1 : 0) - wobble) * Math.min(1, dt * (state === 'STUMBLED' ? 6 : 2.5));
-    weary += ((state === 'TIRED' ? 1 : 0) - weary) * Math.min(1, dt * 2);
-    glory += ((state === 'FINISHED' ? 1 : 0) - glory) * Math.min(1, dt * 1.5);
-    limp += ((state === 'DNF' ? 1 : 0) - limp) * Math.min(1, dt * 1.2);
+    vitals.update(state, speed, dt, time);
+    const { pace: v, wobble, weary, glory, limp } = vitals;
     const hover = Math.max(1 - smooth(0.2, 2.6, v), limp);
     const jet = (1 - hover) * (1 - 0.2 * weary);
     const rate = (0.5 + 0.105 * v) * (1 - 0.22 * weary) * (1 - limp);
@@ -384,8 +305,6 @@ export function buildOctopus(laneHex: string): AnimalRig {
     }
 
     pose({ dt, time, speed: v, phase: cycle * tau, weary, wobble, glory, limp });
-    tint(state, dt);
-    effects.update(state, dt, time);
   };
 
   return { root, height: 2.55, update };

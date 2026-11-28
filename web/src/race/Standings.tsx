@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Lane } from '../components/ui';
+import { Lane, Panel, Tabs } from '../components/ui';
 import { readLocal, writeLocal } from '../lib/hooks';
 import { fmtClock, fmtRaceTime } from '../lib/format';
 import type { Entrant, Market, Race, RaceTick } from '../lib/types';
@@ -37,10 +37,7 @@ function liveWinChances(winMarket: Market | null | undefined): Map<string, numbe
   return new Map(winMarket.selections.map((selection) => [selection.entrantId, selection.probability]));
 }
 
-export function fadingRunners(
-  order: { id: string; state: string }[],
-  winChances: Map<string, number> | null,
-): Set<string> {
+function fadingRunners(order: { id: string; state: string }[], winChances: Map<string, number> | null): Set<string> {
   const fading = new Set<string>();
   if (!winChances) return fading;
   let bestBehind = 0;
@@ -159,25 +156,16 @@ export function Standings({
         )}
       </div>
       {showGapToggle && (
-        <fieldset className="tabs gap-toggle" aria-label="Gap shown">
-          {(
-            [
-              ['leader', 'To leader'],
-              ['interval', 'Interval'],
-            ] as const
-          ).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              className={gapMode === mode ? 'active' : undefined}
-              aria-pressed={gapMode === mode}
-              data-testid={`gap-mode-${mode}`}
-              onClick={() => chooseGapMode(mode)}
-            >
-              {label}
-            </button>
-          ))}
-        </fieldset>
+        <Tabs
+          label="Gap shown"
+          className="gap-toggle"
+          options={[
+            ['leader', 'To leader', 'gap-mode-leader'],
+            ['interval', 'Interval', 'gap-mode-interval'],
+          ]}
+          value={gapMode}
+          onChange={chooseGapMode}
+        />
       )}
       <div className="standings" data-testid="standings">
         {rows.map((row) => (
@@ -238,10 +226,7 @@ export function RaceFeed({ race, feed }: { race: Race; feed: FeedItem[] }) {
   const name = nameLookup(race.entrants);
   const items = feed.toReversed().slice(0, 40);
   return (
-    <section className="card">
-      <div className="card-head">
-        <h2>Race feed</h2>
-      </div>
+    <Panel title="Race feed">
       {items.length === 0 ? (
         <div className="small muted">Overtakes, stumbles, laps and finishes appear here once the race is running.</div>
       ) : (
@@ -257,6 +242,6 @@ export function RaceFeed({ race, feed }: { race: Race; feed: FeedItem[] }) {
           })}
         </div>
       )}
-    </section>
+    </Panel>
   );
 }

@@ -1,13 +1,7 @@
 import * as THREE from 'three';
-import { normalTexture, pixelTexture, tileFbm } from './kit';
+import { canvasTexture, hash2 as hash, normalTexture, pixelTexture, repeating, tileFbm } from './kit';
 
 const TAU = Math.PI * 2;
-
-function hash(x: number, y: number, seed: number): number {
-  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(seed, 1274126177);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-}
 
 function rgb(hex: string): [number, number, number] {
   const c = new THREE.Color(hex);
@@ -93,9 +87,7 @@ export function causticTexture(size = 512): THREE.DataTexture {
     data[i * 4 + 2] = byte;
     data[i * 4 + 3] = 255;
   }
-  const texture = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
-  texture.wrapS = THREE.RepeatWrapping;
-  texture.wrapT = THREE.RepeatWrapping;
+  const texture = repeating(new THREE.DataTexture(data, size, size, THREE.RGBAFormat));
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = true;
@@ -122,7 +114,7 @@ export function waterNormalTexture(): THREE.CanvasTexture {
   return normalTexture(height, 256, 5);
 }
 
-export type TileSet = { map: THREE.CanvasTexture; normalMap: THREE.CanvasTexture };
+type TileSet = { map: THREE.CanvasTexture; normalMap: THREE.CanvasTexture };
 
 export function tileTextures(base: string, grout: string, seed: number, tiles = 8, size = 512): TileSet {
   const [br, bg, bb] = rgb(base);
@@ -250,51 +242,41 @@ export function sandTextures(seed: number, ripples: number): TileSet {
 
 export function ropeTexture(colors: string[], run: number): THREE.CanvasTexture {
   const disc = 16;
-  const width = colors.length * run * disc;
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = 8;
-  const ctx = canvas.getContext('2d')!;
-  for (let i = 0; i < colors.length * run; i += 1) {
-    ctx.fillStyle = colors[Math.floor(i / run)];
-    ctx.fillRect(i * disc, 0, disc, 8);
-    const shade = ctx.createLinearGradient(i * disc, 0, (i + 1) * disc, 0);
-    shade.addColorStop(0, 'rgba(0,0,0,0.55)');
-    shade.addColorStop(0.18, 'rgba(0,0,0,0)');
-    shade.addColorStop(0.5, 'rgba(255,255,255,0.18)');
-    shade.addColorStop(0.82, 'rgba(0,0,0,0)');
-    shade.addColorStop(1, 'rgba(0,0,0,0.55)');
-    ctx.fillStyle = shade;
-    ctx.fillRect(i * disc, 0, disc, 8);
-  }
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.wrapS = THREE.RepeatWrapping;
-  texture.wrapT = THREE.RepeatWrapping;
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 8;
-  return texture;
+  const stops: [number, string][] = [
+    [0, 'rgba(0,0,0,0.55)'],
+    [0.18, 'rgba(0,0,0,0)'],
+    [0.5, 'rgba(255,255,255,0.18)'],
+    [0.82, 'rgba(0,0,0,0)'],
+    [1, 'rgba(0,0,0,0.55)'],
+  ];
+  return repeating(
+    canvasTexture(colors.length * run * disc, 8, (ctx) => {
+      for (let i = 0; i < colors.length * run; i += 1) {
+        ctx.fillStyle = colors[Math.floor(i / run)];
+        ctx.fillRect(i * disc, 0, disc, 8);
+        const shade = ctx.createLinearGradient(i * disc, 0, (i + 1) * disc, 0);
+        for (const [at, color] of stops) shade.addColorStop(at, color);
+        ctx.fillStyle = shade;
+        ctx.fillRect(i * disc, 0, disc, 8);
+      }
+    }),
+  );
 }
 
 export function labelTexture(lines: string[], background: string, ink: string): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = background;
-  ctx.fillRect(0, 0, 256, 128);
-  ctx.strokeStyle = ink;
-  ctx.lineWidth = 6;
-  ctx.strokeRect(6, 6, 244, 116);
-  ctx.fillStyle = ink;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  const sizePx = lines.length > 1 ? 44 : 72;
-  ctx.font = `700 ${sizePx}px system-ui, sans-serif`;
-  lines.forEach((line, i) => ctx.fillText(line, 128, 64 + (i - (lines.length - 1) / 2) * (sizePx + 6)));
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 8;
-  return texture;
+  return canvasTexture(256, 128, (ctx) => {
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, 256, 128);
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 6;
+    ctx.strokeRect(6, 6, 244, 116);
+    ctx.fillStyle = ink;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const sizePx = lines.length > 1 ? 44 : 72;
+    ctx.font = `700 ${sizePx}px system-ui, sans-serif`;
+    lines.forEach((line, i) => ctx.fillText(line, 128, 64 + (i - (lines.length - 1) / 2) * (sizePx + 6)));
+  });
 }
 
 export function hallWallTexture(seed: number): THREE.CanvasTexture {
@@ -315,44 +297,38 @@ export function hallWallTexture(seed: number): THREE.CanvasTexture {
 }
 
 export function posterTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d')!;
   const themes = [
     ['#0b3954', '#1f8a9e', '#ffd166'],
     ['#3d1e4f', '#b0508a', '#ffe8c2'],
     ['#0d3b2e', '#2f9e77', '#f4f1de'],
     ['#4a1f14', '#d1663a', '#ffe3a3'],
   ];
-  themes.forEach(([dark, mid, ink], i) => {
-    const x = i * 128;
-    const gradient = ctx.createLinearGradient(x, 0, x, 256);
-    gradient.addColorStop(0, mid);
-    gradient.addColorStop(1, dark);
-    ctx.fillStyle = gradient;
-    ctx.fillRect(x, 0, 128, 256);
-    ctx.fillStyle = ink;
-    ctx.beginPath();
-    ctx.ellipse(x + 60, 96, 34, 17 + i * 3, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(x + 90, 96);
-    ctx.lineTo(x + 112, 78);
-    ctx.lineTo(x + 112, 114);
-    ctx.fill();
-    ctx.fillStyle = dark;
-    ctx.beginPath();
-    ctx.arc(x + 42, 92, 3, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = ink;
-    for (let line = 0; line < 4; line += 1) ctx.fillRect(x + 16, 160 + line * 16, 96 - line * 14, 6);
-    ctx.strokeStyle = ink;
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x + 6, 6, 116, 244);
-  });
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
-  return texture;
+  const draw = (ctx: CanvasRenderingContext2D) =>
+    themes.forEach(([dark, mid, ink], i) => {
+      const x = i * 128;
+      const gradient = ctx.createLinearGradient(x, 0, x, 256);
+      gradient.addColorStop(0, mid);
+      gradient.addColorStop(1, dark);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(x, 0, 128, 256);
+      ctx.fillStyle = ink;
+      ctx.beginPath();
+      ctx.ellipse(x + 60, 96, 34, 17 + i * 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x + 90, 96);
+      ctx.lineTo(x + 112, 78);
+      ctx.lineTo(x + 112, 114);
+      ctx.fill();
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      ctx.arc(x + 42, 92, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = ink;
+      for (let line = 0; line < 4; line += 1) ctx.fillRect(x + 16, 160 + line * 16, 96 - line * 14, 6);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x + 6, 6, 116, 244);
+    });
+  return canvasTexture(512, 256, draw, 4);
 }

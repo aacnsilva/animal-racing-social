@@ -8,27 +8,28 @@ fn temperament(text: &str) -> Res<Temperament> {
     Temperament::parse(text).context(&format!("invalid temperament {text}"))
 }
 
-pub fn entrant_from_proto(info: &EntrantInfo) -> Res<EntrantInput> {
-    let stats = info
-        .stats
-        .as_ref()
-        .context(&format!("entrant {} has no stats", info.entrant_id))?;
-    Ok(EntrantInput {
-        entrant_id: info.entrant_id.clone(),
-        animal_id: info.animal_id.to_string(),
-        lane: info.lane,
-        temperament: temperament(&info.temperament)?,
-        stats: Stats {
-            velocity: stats.velocity,
-            stamina: stats.stamina,
-            acceleration: stats.acceleration,
-            consistency: stats.consistency,
-        },
-    })
-}
-
 pub fn entrants_from_proto(infos: &[EntrantInfo]) -> Res<Vec<EntrantInput>> {
-    infos.iter().map(entrant_from_proto).collect()
+    infos
+        .iter()
+        .map(|info| {
+            let stats = info
+                .stats
+                .as_ref()
+                .context(&format!("entrant {} has no stats", info.entrant_id))?;
+            Ok(EntrantInput {
+                entrant_id: info.entrant_id.clone(),
+                animal_id: info.animal_id.to_string(),
+                lane: info.lane,
+                temperament: temperament(&info.temperament)?,
+                stats: Stats {
+                    velocity: stats.velocity,
+                    stamina: stats.stamina,
+                    acceleration: stats.acceleration,
+                    consistency: stats.consistency,
+                },
+            })
+        })
+        .collect()
 }
 
 fn stat(value: &serde_json::Value, name: &str) -> Res<f64> {
@@ -50,6 +51,19 @@ pub fn stats_from_json(value: &serde_json::Value) -> Res<Stats> {
 
 pub const ENTRANT_COLUMNS: &str =
     "race_id, entrant_id, animal_id, lane, temperament, stats_snapshot";
+
+pub async fn race_entrant_rows(
+    client: &tokio_postgres::Client,
+    race_id: i64,
+) -> Res<Vec<tokio_postgres::Row>> {
+    let query = format!(
+        "SELECT {ENTRANT_COLUMNS} FROM racing.race_entrants WHERE race_id = $1 ORDER BY entrant_id"
+    );
+    client
+        .query(&query, &[&race_id])
+        .await
+        .context("load entrants")
+}
 
 pub fn entrant_from_row(row: &tokio_postgres::Row) -> Res<EntrantInput> {
     let entrant_id: i32 = row.try_get("entrant_id").context("entrant_id")?;

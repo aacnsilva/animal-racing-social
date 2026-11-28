@@ -39,35 +39,8 @@ USAGE:
 ENV: DATABASE_URL KAFKA_BROKERS REDIS_URL PORT SCRIPT_KEYS SCRIPT_KEY_ID REPLAY_RETENTION_HOURS
      RUST_LOG OTEL_EXPORTER_OTLP_ENDPOINT OTEL_SERVICE_NAME OTEL_RESOURCE_ATTRIBUTES OTEL_SDK_DISABLED";
 
-#[expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "CLI usage, version and fatal argument errors go to the terminal before telemetry starts"
-)]
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("--help" | "-h" | "help") => println!("{USAGE}"),
-        Some("--version" | "-V") => {
-            println!("race-broadcaster {}", race_engine_core::ENGINE_VERSION);
-        }
-        Some(other) => {
-            eprintln!("unknown argument {other}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-        None => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            runtime.block_on(async {
-                telemetry::init("race-broadcaster");
-                if let Err(err) = run().await {
-                    tracing::error!("{err}");
-                    telemetry::exit(1).await;
-                }
-            });
-        }
-    }
+    ars_infra::service::main("race-broadcaster", USAGE, run);
 }
 
 async fn healthz(State(ctx): State<Arc<Ctx>>) -> Json<serde_json::Value> {
@@ -79,26 +52,16 @@ async fn healthz(State(ctx): State<Arc<Ctx>>) -> Json<serde_json::Value> {
 }
 
 async fn run() -> Res<()> {
-    telemetry::exit_on_signal();
     let keyring = Keyring::from_env()?;
     let port: u16 = config::number("PORT", 7002);
     let url = config::database_url();
     let retention_hours = config::number::<i64>("REPLAY_RETENTION_HOURS", 24).max(24);
     let producer = Producer::new(&config::kafka_brokers(), "race-broadcaster")?;
-    let redis = loop {
-        match ars_infra::redis_store::connect(&config::redis_url()).await {
-            Ok(connection) => break connection,
-            Err(err) => {
-                tracing::warn!("{err}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        }
-    };
     let ctx = Arc::new(Ctx {
         db: Db::new(&url, 8),
         producer,
         keyring,
-        redis,
+        redis: ars_infra::redis_store::connect().await,
         retention_hours,
         leader: AtomicBool::new(false),
         live: AtomicUsize::new(0),
@@ -106,12 +69,7 @@ async fn run() -> Res<()> {
     let router = Router::new()
         .route("/healthz", get(healthz))
         .with_state(ctx.clone());
-    tokio::spawn(async move {
-        if let Err(err) = ars_infra::http::serve(port, router).await {
-            tracing::error!("{err}");
-            telemetry::exit(1).await;
-        }
-    });
+    ars_infra::http::spawn(port, router);
     ctx.db.wait_ready().await;
     let lock_client = acquire_leadership(&url).await;
     ctx.leader.store(true, Ordering::Relaxed);

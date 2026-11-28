@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useEffectEvent, useState, type ReactNode } from 'react';
-import { Empty, ErrorNotice, Loading, Pager, SignInPrompt } from '../components/ui';
+import { useCallback, useEffect, useEffectEvent, useState, type InputHTMLAttributes, type ReactNode } from 'react';
+import { Empty, ErrorNotice, Field, Loading, Notice, PageHead, Pager, SignInPrompt, Tabs } from '../components/ui';
 import { api, ApiError, qs, useSession } from '../lib/api';
 import { toast } from '../lib/app';
 import { friendlyError } from '../lib/errors';
@@ -13,18 +13,34 @@ type Result = { kind: 'success' | 'error'; text: string; code?: string } | null;
 function ResultNotice({ result, testId }: { result: Result; testId?: string }) {
   if (!result) return null;
   return (
-    <div className={`notice small ${result.kind}`} data-testid={testId}>
+    <Notice tone={`small ${result.kind}`} code={result.code} testId={testId}>
       {result.text}
-      {result.code && <span className="code">{result.code}</span>}
-    </div>
+    </Notice>
   );
 }
 
-const fail = (error: unknown): Result => ({
-  kind: 'error',
-  text: friendlyError(error),
-  code: error instanceof ApiError ? error.code : undefined,
-});
+const fail = (error: unknown): Result =>
+  error instanceof RangeError
+    ? { kind: 'error', text: 'Pick valid start and end dates.' }
+    : { kind: 'error', text: friendlyError(error), code: error instanceof ApiError ? error.code : undefined };
+
+function useAction() {
+  const [result, setResult] = useState<Result>(null);
+  const [busy, setBusy] = useState(false);
+  const run = async (action: () => Promise<string | void>) => {
+    setBusy(true);
+    setResult(null);
+    try {
+      const text = await action();
+      if (text) setResult({ kind: 'success', text });
+    } catch (error) {
+      setResult(fail(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { result, setResult, busy, run };
+}
 
 function Card({ title, children, hint }: { title: string; children: ReactNode; hint?: string }) {
   return (
@@ -42,12 +58,59 @@ function Card({ title, children, hint }: { title: string; children: ReactNode; h
   );
 }
 
+function Input({
+  label,
+  onValue,
+  className = 'input',
+  ...props
+}: { label: string; onValue: (value: string) => void } & InputHTMLAttributes<HTMLInputElement>) {
+  return (
+    <Field label={label}>
+      <input className={className} onChange={(e) => onValue(e.target.value)} {...props} />
+    </Field>
+  );
+}
+
+function Table<T>({
+  rows,
+  empty,
+  head,
+  maxHeight,
+  children,
+}: {
+  rows: T[] | null | undefined;
+  empty?: ReactNode;
+  head?: ReactNode;
+  maxHeight?: number;
+  children: (row: T) => ReactNode;
+}) {
+  if (!rows) return <Loading />;
+  if (!rows.length && empty) return typeof empty === 'string' ? <div className="small muted">{empty}</div> : empty;
+  return (
+    <div className="table-wrap" style={maxHeight ? { maxHeight } : undefined}>
+      <table className="table">
+        {head && (
+          <thead>
+            <tr>{head}</tr>
+          </thead>
+        )}
+        <tbody>{rows.map(children)}</tbody>
+      </table>
+    </div>
+  );
+}
+
 const SPECIES_OPTIONS: readonly Species[] = ['HORSE', 'GIRAFFE', 'SHARK', 'OCTOPUS'];
 const RACE_CLASS_OPTIONS: readonly RaceClass[] = ['SPRINT', 'STANDARD', 'ENDURANCE'];
+const AUTO_FILL = { gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' };
 
 function fieldOf(value: unknown, key: string): unknown {
   if (!value || typeof value !== 'object') return undefined;
   return Object.fromEntries(Object.entries(value))[key];
+}
+
+function reasonBody(reason: string) {
+  return reason.trim() ? { reason: reason.trim() } : {};
 }
 
 function ScheduleRace() {
@@ -56,19 +119,16 @@ function ScheduleRace() {
   const [minutes, setMinutes] = useState('2');
   const [venueId, setVenueId] = useState('');
   const [fieldSize, setFieldSize] = useState('');
-  const [busy, setBusy] = useState(false);
   const [raceId, setRaceId] = useState<string | null>(null);
-  const [result, setResult] = useState<Result>(null);
+  const { result, busy, run } = useAction();
   const venues = useAsync(() => api<Venue[]>(`/v1/venues${qs({ class: raceClass })}`), [raceClass]);
 
-  const submit = async () => {
-    setBusy(true);
-    setResult(null);
+  const submit = () => {
     setRaceId(null);
-    const requested = Number(minutes);
-    const seconds = Math.max(70, Number.isFinite(requested) ? requested * 60 : 120);
-    const startAt = new Date(Date.now() + seconds * 1000).toISOString();
-    try {
+    return run(async () => {
+      const requested = Number(minutes);
+      const seconds = Math.max(70, Number.isFinite(requested) ? requested * 60 : 120);
+      const startAt = new Date(Date.now() + seconds * 1000).toISOString();
       const response = await api<{ raceId: string }>('/v1/admin/races', {
         method: 'POST',
         body: {
@@ -80,15 +140,8 @@ function ScheduleRace() {
         },
       });
       setRaceId(response.raceId);
-      setResult({
-        kind: 'success',
-        text: `Scheduled for ${fmtTime(startAt)}${seconds !== requested * 60 ? ' (moved to the earliest allowed start)' : ''}. It appears on the card once its script is sealed.`,
-      });
-    } catch (error) {
-      setResult(fail(error));
-    } finally {
-      setBusy(false);
-    }
+      return `Scheduled for ${fmtTime(startAt)}${seconds !== requested * 60 ? ' (moved to the earliest allowed start)' : ''}. It appears on the card once its script is sealed.`;
+    });
   };
 
   return (
@@ -97,8 +150,7 @@ function ScheduleRace() {
       hint="Starts must be at least 65 seconds ahead. The engine plans laps and seals the script asynchronously."
     >
       <div className="form-grid">
-        <label className="field">
-          <span>Species</span>
+        <Field label="Species">
           <select
             className="select"
             data-testid="admin-race-species"
@@ -113,9 +165,8 @@ function ScheduleRace() {
             <option value="SHARK">Shark</option>
             <option value="OCTOPUS">Octopus</option>
           </select>
-        </label>
-        <label className="field">
-          <span>Class</span>
+        </Field>
+        <Field label="Class">
           <select
             className="select"
             data-testid="admin-race-class"
@@ -125,25 +176,23 @@ function ScheduleRace() {
               setVenueId('');
             }}
           >
-            <option value="SPRINT">Sprint</option>
-            <option value="STANDARD">Standard</option>
-            <option value="ENDURANCE">Endurance</option>
+            {RACE_CLASS_OPTIONS.map((c) => (
+              <option key={c} value={c}>
+                {CLASS_LABEL[c]}
+              </option>
+            ))}
           </select>
-        </label>
-        <label className="field">
-          <span>Minutes from now</span>
-          <input
-            className="input"
-            data-testid="admin-race-minutes"
-            type="number"
-            min="1.1"
-            step="0.5"
-            value={minutes}
-            onChange={(e) => setMinutes(e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Venue (optional)</span>
+        </Field>
+        <Input
+          label="Minutes from now"
+          data-testid="admin-race-minutes"
+          type="number"
+          min="1.1"
+          step="0.5"
+          value={minutes}
+          onValue={setMinutes}
+        />
+        <Field label="Venue (optional)">
           <select
             className="select"
             value={venueId}
@@ -159,9 +208,8 @@ function ScheduleRace() {
                 </option>
               ))}
           </select>
-        </label>
-        <label className="field">
-          <span>Field size</span>
+        </Field>
+        <Field label="Field size">
           <select
             className="select"
             value={fieldSize}
@@ -175,7 +223,7 @@ function ScheduleRace() {
               </option>
             ))}
           </select>
-        </label>
+        </Field>
       </div>
       <div className="row wrap">
         <button
@@ -203,42 +251,26 @@ function ScheduleRace() {
 function CancelRace() {
   const [raceId, setRaceId] = useState('');
   const [reason, setReason] = useState('');
-  const [result, setResult] = useState<Result>(null);
-  const [busy, setBusy] = useState(false);
-  const submit = async () => {
-    setBusy(true);
-    setResult(null);
-    try {
+  const { result, busy, run } = useAction();
+  const submit = () =>
+    run(async () => {
       await api(`/v1/admin/races/${encodeURIComponent(raceId.trim())}/cancel`, {
         method: 'POST',
-        body: reason.trim() ? { reason: reason.trim() } : {},
+        body: reasonBody(reason),
       });
-      setResult({
-        kind: 'success',
-        text: `Cancellation requested for race ${raceId.trim()}. Markets will be voided and stakes refunded.`,
-      });
-    } catch (error) {
-      setResult(fail(error));
-    } finally {
-      setBusy(false);
-    }
-  };
+      return `Cancellation requested for race ${raceId.trim()}. Markets will be voided and stakes refunded.`;
+    });
   return (
     <Card title="Cancel a race" hint="Voids every market and refunds all bets.">
-      <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}>
-        <label className="field">
-          <span>Race id</span>
-          <input
-            className="input mono"
-            data-testid="admin-cancel-race-id"
-            value={raceId}
-            onChange={(e) => setRaceId(e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Reason</span>
-          <input className="input" value={reason} placeholder="ADMIN" onChange={(e) => setReason(e.target.value)} />
-        </label>
+      <div className="form-grid" style={AUTO_FILL}>
+        <Input
+          label="Race id"
+          className="input mono"
+          data-testid="admin-cancel-race-id"
+          value={raceId}
+          onValue={setRaceId}
+        />
+        <Input label="Reason" value={reason} placeholder="ADMIN" onValue={setReason} />
       </div>
       <div>
         <button
@@ -260,32 +292,22 @@ function UpcomingRaces() {
   return (
     <Card title="On the card">
       {schedule.error ? <ErrorNotice error={schedule.error} onRetry={schedule.reload} /> : null}
-      {!schedule.data ? (
-        <Loading />
-      ) : schedule.data.items.length === 0 ? (
-        <div className="small muted">Nothing scheduled.</div>
-      ) : (
-        <div className="table-wrap" style={{ maxHeight: 320 }}>
-          <table className="table">
-            <tbody>
-              {schedule.data.items.map((race) => (
-                <tr key={race.id}>
-                  <td className="num">{fmtTime(race.startAt)}</td>
-                  <td>
-                    <Link to={`/races/${race.id}`} className="link">
-                      {race.venueName}
-                    </Link>
-                    <div className="tiny muted mono">{race.id}</div>
-                  </td>
-                  <td>
-                    <span className={`status status-${race.status}`}>{race.status}</span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <Table rows={schedule.data?.items} empty="Nothing scheduled." maxHeight={320}>
+        {(race) => (
+          <tr key={race.id}>
+            <td className="num">{fmtTime(race.startAt)}</td>
+            <td>
+              <Link to={`/races/${race.id}`} className="link">
+                {race.venueName}
+              </Link>
+              <div className="tiny muted mono">{race.id}</div>
+            </td>
+            <td>
+              <span className={`status status-${race.status}`}>{race.status}</span>
+            </td>
+          </tr>
+        )}
+      </Table>
       <div>
         <button className="btn small" onClick={schedule.reload}>
           Refresh
@@ -295,76 +317,62 @@ function UpcomingRaces() {
   );
 }
 
+const MARKET_ACTIONS = [
+  { action: 'suspend', label: 'Suspend', className: 'btn' },
+  { action: 'resume', label: 'Resume', className: 'btn' },
+  { action: 'void', label: 'Void', className: 'btn danger' },
+] as const;
+
 function MarketControl() {
   const [marketId, setMarketId] = useState('');
   const [reason, setReason] = useState('');
-  const [result, setResult] = useState<Result>(null);
-  const act = async (action: 'suspend' | 'resume' | 'void') => {
-    setResult(null);
-    try {
+  const { result, run } = useAction();
+  const act = (action: string) =>
+    run(async () => {
       await api(`/v1/admin/markets/${encodeURIComponent(marketId.trim())}/${action}`, {
         method: 'POST',
-        body: reason.trim() ? { reason: reason.trim() } : {},
+        body: reasonBody(reason),
       });
-      setResult({ kind: 'success', text: `${action} requested for market ${marketId.trim()}.` });
-    } catch (error) {
-      setResult(fail(error));
-    }
-  };
+      return `${action} requested for market ${marketId.trim()}.`;
+    });
   return (
     <Card title="Market controls" hint="Find market ids on a race page (each market card carries its id).">
-      <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}>
-        <label className="field">
-          <span>Market id</span>
-          <input
-            className="input mono"
-            data-testid="admin-market-id"
-            value={marketId}
-            onChange={(e) => setMarketId(e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Reason</span>
-          <input className="input" value={reason} placeholder="MANUAL" onChange={(e) => setReason(e.target.value)} />
-        </label>
+      <div className="form-grid" style={AUTO_FILL}>
+        <Input
+          label="Market id"
+          className="input mono"
+          data-testid="admin-market-id"
+          value={marketId}
+          onValue={setMarketId}
+        />
+        <Input label="Reason" value={reason} placeholder="MANUAL" onValue={setReason} />
       </div>
       <div className="row wrap">
-        <button
-          className="btn"
-          data-testid="admin-market-suspend"
-          disabled={!marketId.trim()}
-          onClick={() => void act('suspend')}
-        >
-          Suspend
-        </button>
-        <button
-          className="btn"
-          data-testid="admin-market-resume"
-          disabled={!marketId.trim()}
-          onClick={() => void act('resume')}
-        >
-          Resume
-        </button>
-        <button
-          className="btn danger"
-          data-testid="admin-market-void"
-          disabled={!marketId.trim()}
-          onClick={() => void act('void')}
-        >
-          Void
-        </button>
+        {MARKET_ACTIONS.map(({ action, label, className }) => (
+          <button
+            key={action}
+            className={className}
+            data-testid={`admin-market-${action}`}
+            disabled={!marketId.trim()}
+            onClick={() => void act(action)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
       <ResultNotice result={result} testId="admin-market-message" />
     </Card>
   );
 }
 
+const identity = (value: unknown) => value;
+
 function JsonEditor({
   title,
   hint,
   load,
   save,
-  transform,
+  transform = identity,
 }: {
   title: string;
   hint: string;
@@ -374,24 +382,15 @@ function JsonEditor({
 }) {
   const [text, setText] = useState('');
   const [loaded, setLoaded] = useState<unknown>(null);
-  const [result, setResult] = useState<Result>(null);
-  const [busy, setBusy] = useState(false);
-  const applyLoaded = (value: unknown) => {
+  const { result, setResult, busy, run } = useAction();
+  const apply = (value: unknown) => {
     setLoaded(value);
-    setText(JSON.stringify(transform ? transform(value) : value, null, 2));
+    setText(JSON.stringify(transform(value), null, 2));
   };
-  const reload = async () => {
-    setResult(null);
-    try {
-      applyLoaded(await load());
-    } catch (error) {
-      setResult(fail(error));
-    }
-  };
-  const applyInitial = useEffectEvent(applyLoaded);
+  const applyInitial = useEffectEvent(apply);
   useEffect(() => {
     let cancelled = false;
-    const run = async () => {
+    const execute = async () => {
       try {
         const value = await load();
         if (!cancelled) applyInitial(value);
@@ -399,12 +398,12 @@ function JsonEditor({
         if (!cancelled) setResult(fail(error));
       }
     };
-    void run();
+    void execute();
     return () => {
       cancelled = true;
     };
-  }, [load]);
-  const submit = async () => {
+  }, [load, setResult]);
+  const submit = () => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -412,29 +411,21 @@ function JsonEditor({
       setResult({ kind: 'error', text: `Invalid JSON: ${error instanceof Error ? error.message : 'parse failed'}` });
       return;
     }
-    setBusy(true);
-    try {
-      const saved = await save(parsed);
-      setLoaded(saved);
-      setText(JSON.stringify(transform ? transform(saved) : saved, null, 2));
-      setResult({ kind: 'success', text: 'Saved as a new version.' });
-    } catch (error) {
-      setResult(fail(error));
-    } finally {
-      setBusy(false);
-    }
+    void run(async () => {
+      apply(await save(parsed));
+      return 'Saved as a new version.';
+    });
   };
-  const loadedVersion = fieldOf(loaded, 'version');
-  const version = typeof loadedVersion === 'number' ? loadedVersion : undefined;
+  const version = fieldOf(loaded, 'version');
   return (
     <Card title={title} hint={hint}>
-      {version !== undefined && <span className="chip">version {version}</span>}
+      {typeof version === 'number' && <span className="chip">version {version}</span>}
       <textarea className="textarea" value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
       <div className="row">
-        <button className="btn primary" onClick={() => void submit()} disabled={busy}>
+        <button className="btn primary" onClick={submit} disabled={busy}>
           Save new version
         </button>
-        <button className="btn ghost" onClick={() => void reload()}>
+        <button className="btn ghost" onClick={() => void run(async () => apply(await load()))}>
           Reload
         </button>
       </div>
@@ -457,13 +448,11 @@ function Templates() {
   const load = useCallback(() => api<unknown>(`/v1/admin/market-templates/${raceClass}`), [raceClass]);
   return (
     <div className="stack">
-      <div className="tabs">
-        {(['SPRINT', 'STANDARD', 'ENDURANCE'] as const).map((c) => (
-          <button key={c} className={raceClass === c ? 'active' : ''} onClick={() => setRaceClass(c)}>
-            {CLASS_LABEL[c]}
-          </button>
-        ))}
-      </div>
+      <Tabs
+        options={RACE_CLASS_OPTIONS.map((c) => [c, CLASS_LABEL[c]] as const)}
+        value={raceClass}
+        onChange={setRaceClass}
+      />
       <JsonEditor
         key={raceClass}
         title={`Market template · ${CLASS_LABEL[raceClass]}`}
@@ -481,6 +470,14 @@ function Templates() {
   );
 }
 
+const SEASON_FIELDS = [
+  { key: 'startsAt', label: 'Starts', type: 'datetime-local' },
+  { key: 'endsAt', label: 'Ends', type: 'datetime-local' },
+  { key: 'startingGrant', label: 'Starting grant', type: 'number' },
+  { key: 'dailyGrant', label: 'Daily grant', type: 'number' },
+  { key: 'lifesaverGrant', label: 'Lifesaver grant', type: 'number' },
+] as const;
+
 function Seasons() {
   const seasons = useAsync(() => api<Season[]>('/v1/admin/seasons'), []);
   const [form, setForm] = useState({
@@ -491,10 +488,9 @@ function Seasons() {
     dailyGrant: '50',
     lifesaverGrant: '500',
   });
-  const [result, setResult] = useState<Result>(null);
-  const create = async () => {
-    setResult(null);
-    try {
+  const { result, run } = useAction();
+  const create = () =>
+    run(async () => {
       await api<Season>('/v1/admin/seasons', {
         method: 'POST',
         body: {
@@ -506,104 +502,55 @@ function Seasons() {
           lifesaverGrant: Number(form.lifesaverGrant),
         },
       });
-      setResult({ kind: 'success', text: 'Season created.' });
       seasons.reload();
-    } catch (error) {
-      setResult(error instanceof RangeError ? { kind: 'error', text: 'Pick valid start and end dates.' } : fail(error));
-    }
-  };
+      return 'Season created.';
+    });
   return (
     <div className="admin-grid">
       <Card title="Seasons">
         {seasons.error ? <ErrorNotice error={seasons.error} /> : null}
-        {!seasons.data ? (
-          <Loading />
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Status</th>
-                  <th>Window</th>
-                  <th className="right">Grants</th>
-                </tr>
-              </thead>
-              <tbody>
-                {seasons.data.map((season) => (
-                  <tr key={season.id}>
-                    <td>
-                      <b>{season.name}</b>
-                      <div className="tiny muted mono">{season.id}</div>
-                    </td>
-                    <td>
-                      <span className={`chip ${season.status === 'ACTIVE' ? 'green' : 'grey'}`}>{season.status}</span>
-                    </td>
-                    <td className="small">
-                      {fmtDateTime(season.startsAt)} → {fmtDateTime(season.endsAt)}
-                    </td>
-                    <td className="right num small">
-                      {fmtPoints(season.startingGrant)} / {fmtPoints(season.dailyGrant)} /{' '}
-                      {fmtPoints(season.lifesaverGrant)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <Table
+          rows={seasons.data}
+          head={
+            <>
+              <th>Name</th>
+              <th>Status</th>
+              <th>Window</th>
+              <th className="right">Grants</th>
+            </>
+          }
+        >
+          {(season) => (
+            <tr key={season.id}>
+              <td>
+                <b>{season.name}</b>
+                <div className="tiny muted mono">{season.id}</div>
+              </td>
+              <td>
+                <span className={`chip ${season.status === 'ACTIVE' ? 'green' : 'grey'}`}>{season.status}</span>
+              </td>
+              <td className="small">
+                {fmtDateTime(season.startsAt)} → {fmtDateTime(season.endsAt)}
+              </td>
+              <td className="right num small">
+                {fmtPoints(season.startingGrant)} / {fmtPoints(season.dailyGrant)} / {fmtPoints(season.lifesaverGrant)}
+              </td>
+            </tr>
+          )}
+        </Table>
       </Card>
       <Card title="Create season" hint="Seasons cannot overlap and must last at least two hours.">
-        <label className="field">
-          <span>Name</span>
-          <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-        </label>
+        <Input label="Name" value={form.name} onValue={(name) => setForm({ ...form, name })} />
         <div className="form-grid form-pair">
-          <label className="field">
-            <span>Starts</span>
-            <input
-              className="input"
-              type="datetime-local"
-              value={form.startsAt}
-              onChange={(e) => setForm({ ...form, startsAt: e.target.value })}
+          {SEASON_FIELDS.map(({ key, label, type }) => (
+            <Input
+              key={key}
+              label={label}
+              type={type}
+              value={form[key]}
+              onValue={(value) => setForm({ ...form, [key]: value })}
             />
-          </label>
-          <label className="field">
-            <span>Ends</span>
-            <input
-              className="input"
-              type="datetime-local"
-              value={form.endsAt}
-              onChange={(e) => setForm({ ...form, endsAt: e.target.value })}
-            />
-          </label>
-          <label className="field">
-            <span>Starting grant</span>
-            <input
-              className="input"
-              type="number"
-              value={form.startingGrant}
-              onChange={(e) => setForm({ ...form, startingGrant: e.target.value })}
-            />
-          </label>
-          <label className="field">
-            <span>Daily grant</span>
-            <input
-              className="input"
-              type="number"
-              value={form.dailyGrant}
-              onChange={(e) => setForm({ ...form, dailyGrant: e.target.value })}
-            />
-          </label>
-          <label className="field">
-            <span>Lifesaver grant</span>
-            <input
-              className="input"
-              type="number"
-              value={form.lifesaverGrant}
-              onChange={(e) => setForm({ ...form, lifesaverGrant: e.target.value })}
-            />
-          </label>
+          ))}
         </div>
         <div>
           <button
@@ -642,6 +589,15 @@ type AdminUser = User & {
   wallets: { seasonId: string; balance: number; inOpenBets: number }[];
 };
 
+function RoleChips({ user }: { user: { role: string; bannedAt: string | null } }) {
+  return (
+    <>
+      {user.role === 'ADMIN' && <span className="chip gold">admin</span>}{' '}
+      {user.bannedAt && <span className="chip red">banned</span>}
+    </>
+  );
+}
+
 function UserDetail({ userId, onChanged }: { userId: string; onChanged: () => void }) {
   const detail = useAsync(() => api<AdminUser>(`/v1/admin/users/${userId}`), [userId]);
   const ledger = useAsync(() => api<{ items: LedgerEntry[] }>(`/v1/admin/users/${userId}/ledger`), [userId]);
@@ -649,47 +605,38 @@ function UserDetail({ userId, onChanged }: { userId: string; onChanged: () => vo
   const [amount, setAmount] = useState('');
   const [reason, setReason] = useState('');
   const [banReason, setBanReason] = useState('');
-  const [result, setResult] = useState<Result>(null);
+  const { result, run } = useAction();
   if (detail.error) return <ErrorNotice error={detail.error} />;
   if (!detail.data) return <Loading />;
   const u = detail.data;
-  const adjust = async () => {
-    setResult(null);
-    try {
+  const adjust = () =>
+    run(async () => {
       const response = await api<PointsResponse>(`/v1/admin/users/${userId}/points`, {
         method: 'POST',
         body: { kind, amount: Number(amount), reason },
       });
-      setResult({ kind: 'success', text: pointsMessage(response) });
       setAmount('');
       setReason('');
       detail.reload();
       ledger.reload();
-    } catch (error) {
-      setResult(fail(error));
-    }
-  };
-  const ban = async (banned: boolean) => {
-    setResult(null);
-    try {
+      return pointsMessage(response);
+    });
+  const ban = (banned: boolean) =>
+    run(async () => {
       await api(`/v1/admin/users/${userId}/ban`, {
         method: 'POST',
         body: banned ? { banned, reason: banReason || undefined } : { banned },
       });
-      setResult({ kind: 'success', text: banned ? 'User banned and sessions revoked.' : 'User unbanned.' });
       detail.reload();
       onChanged();
-    } catch (error) {
-      setResult(fail(error));
-    }
-  };
+      return banned ? 'User banned and sessions revoked.' : 'User unbanned.';
+    });
   return (
     <div className="stack">
       <dl className="kv">
         <dt>Name</dt>
         <dd>
-          <b>{u.displayName}</b> {u.role === 'ADMIN' && <span className="chip gold">admin</span>}{' '}
-          {u.bannedAt && <span className="chip red">banned</span>}
+          <b>{u.displayName}</b> <RoleChips user={u} />
         </dd>
         <dt>User id</dt>
         <dd className="mono">{u.userId}</dd>
@@ -715,8 +662,7 @@ function UserDetail({ userId, onChanged }: { userId: string; onChanged: () => vo
         ))}
       </dl>
       <div className="form-grid" style={{ gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' }}>
-        <label className="field">
-          <span>Action</span>
+        <Field label="Action">
           <select
             className="select"
             data-testid="admin-points-kind"
@@ -729,31 +675,25 @@ function UserDetail({ userId, onChanged }: { userId: string; onChanged: () => vo
               </option>
             ))}
           </select>
-        </label>
-        <label className="field">
-          <span>Points</span>
-          <input
-            className="input"
-            type="number"
-            min={1}
-            step={1}
-            data-testid="admin-points-amount"
-            value={amount}
-            onChange={(e) => setAmount(e.target.value)}
-          />
-        </label>
+        </Field>
+        <Input
+          label="Points"
+          type="number"
+          min={1}
+          step={1}
+          data-testid="admin-points-amount"
+          value={amount}
+          onValue={setAmount}
+        />
       </div>
       <div className="form-grid" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
-        <label className="field">
-          <span>Reason (shown to the user)</span>
-          <input
-            className="input"
-            data-testid="admin-points-reason"
-            maxLength={200}
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
-          />
-        </label>
+        <Input
+          label="Reason (shown to the user)"
+          data-testid="admin-points-reason"
+          maxLength={200}
+          value={reason}
+          onValue={setReason}
+        />
         <button
           className={`btn${kind === 'PENALTY' ? ' danger' : ''}`}
           data-testid="admin-points-submit"
@@ -764,60 +704,37 @@ function UserDetail({ userId, onChanged }: { userId: string; onChanged: () => vo
         </button>
       </div>
       <div className="form-grid" style={{ gridTemplateColumns: '1fr auto' }}>
-        <label className="field">
-          <span>Ban reason</span>
-          <input className="input" value={banReason} onChange={(e) => setBanReason(e.target.value)} />
-        </label>
-        {u.bannedAt ? (
-          <button className="btn" onClick={() => void ban(false)}>
-            Unban
-          </button>
-        ) : (
-          <button className="btn danger" onClick={() => void ban(true)}>
-            Ban user
-          </button>
-        )}
+        <Input label="Ban reason" value={banReason} onValue={setBanReason} />
+        <button className={u.bannedAt ? 'btn' : 'btn danger'} onClick={() => void ban(!u.bannedAt)}>
+          {u.bannedAt ? 'Unban' : 'Ban user'}
+        </button>
       </div>
       <ResultNotice result={result} testId="admin-user-result" />
       <h3>Ledger</h3>
-      {!ledger.data ? (
-        <Loading />
-      ) : ledger.data.items.length === 0 ? (
-        <div className="small muted">No entries.</div>
-      ) : (
-        <div className="table-wrap" style={{ maxHeight: 260 }}>
-          <table className="table">
-            <tbody>
-              {ledger.data.items.slice(0, 60).map((entry) => (
-                <tr key={entry.entryId}>
-                  <td className="small">{fmtDateTime(entry.createdAt)}</td>
-                  <td className="small">
-                    {entry.type}
-                    {entry.note && <div className="tiny muted">{entry.note}</div>}
-                  </td>
-                  <td className="right num">{fmtSigned(entry.amount)}</td>
-                  <td className="right num muted">{fmtPoints(entry.balanceAfter)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <Table rows={ledger.data?.items.slice(0, 60)} empty="No entries." maxHeight={260}>
+        {(entry) => (
+          <tr key={entry.entryId}>
+            <td className="small">{fmtDateTime(entry.createdAt)}</td>
+            <td className="small">
+              {entry.type}
+              {entry.note && <div className="tiny muted">{entry.note}</div>}
+            </td>
+            <td className="right num">{fmtSigned(entry.amount)}</td>
+            <td className="right num muted">{fmtPoints(entry.balanceAfter)}</td>
+          </tr>
+        )}
+      </Table>
     </div>
   );
 }
+
+type UserRow = { userId: string; displayName: string; role: string; bannedAt: string | null; createdAt: string };
 
 function Users() {
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
-  const users = useAsync(
-    () =>
-      api<{
-        items: { userId: string; displayName: string; role: string; bannedAt: string | null; createdAt: string }[];
-      }>(`/v1/admin/users${qs({ q: search })}`),
-    [search],
-  );
+  const users = useAsync(() => api<{ items: UserRow[] }>(`/v1/admin/users${qs({ q: search })}`), [search]);
   return (
     <div className="admin-grid">
       <Card title="Users">
@@ -841,37 +758,26 @@ function Users() {
           </button>
         </form>
         {users.error ? <ErrorNotice error={users.error} /> : null}
-        {!users.data ? (
-          <Loading />
-        ) : users.data.items.length === 0 ? (
-          <div className="small muted">No users found.</div>
-        ) : (
-          <div className="table-wrap" style={{ maxHeight: 420 }}>
-            <table className="table">
-              <tbody>
-                {users.data.items.map((user) => (
-                  <tr
-                    key={user.userId}
-                    className={selected === user.userId ? 'me' : ''}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => setSelected(user.userId)}
-                    data-testid="admin-user-row"
-                  >
-                    <td>
-                      <b>{user.displayName}</b>
-                      <div className="tiny muted mono">{user.userId}</div>
-                    </td>
-                    <td>
-                      {user.role === 'ADMIN' && <span className="chip gold">admin</span>}{' '}
-                      {user.bannedAt && <span className="chip red">banned</span>}
-                    </td>
-                    <td className="small muted">{fmtDateTime(user.createdAt)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <Table rows={users.data?.items} empty="No users found." maxHeight={420}>
+          {(user) => (
+            <tr
+              key={user.userId}
+              className={selected === user.userId ? 'me' : ''}
+              style={{ cursor: 'pointer' }}
+              onClick={() => setSelected(user.userId)}
+              data-testid="admin-user-row"
+            >
+              <td>
+                <b>{user.displayName}</b>
+                <div className="tiny muted mono">{user.userId}</div>
+              </td>
+              <td>
+                <RoleChips user={user} />
+              </td>
+              <td className="small muted">{fmtDateTime(user.createdAt)}</td>
+            </tr>
+          )}
+        </Table>
       </Card>
       <Card title="User detail">
         {selected ? (
@@ -890,7 +796,6 @@ type DlqItem = {
   topic: string;
   partition: number;
   offset: string;
-  key: string | null;
   eventType: string | null;
   error: string;
   createdAt: string;
@@ -928,94 +833,80 @@ function Ops() {
         hint="Messages a consumer could not process. Replay re-publishes the original payload."
       >
         {dlq.error ? <ErrorNotice error={dlq.error} /> : null}
-        {!dlq.data ? (
-          <Loading />
-        ) : dlq.data.items.length === 0 ? (
-          <div className="small muted">The DLQ is empty.</div>
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th>Consumer / topic</th>
-                  <th>Event</th>
-                  <th>Error</th>
-                  <th aria-label="Actions" />
-                </tr>
-              </thead>
-              <tbody>
-                {dlq.data.items.map((item) => (
-                  <tr key={item.id} data-testid="admin-dlq-row">
-                    <td className="small">{fmtDateTime(item.createdAt)}</td>
-                    <td className="small">
-                      {item.consumer}
-                      <div className="tiny muted">
-                        {item.topic}#{item.partition}@{item.offset}
-                      </div>
-                    </td>
-                    <td className="small">{item.eventType ?? '—'}</td>
-                    <td className="small" style={{ maxWidth: 360, overflowWrap: 'anywhere' }}>
-                      {item.error}
-                    </td>
-                    <td className="right">
-                      {item.replayedAt ? (
-                        <span className="chip grey">replayed</span>
-                      ) : (
-                        <button className="btn small" onClick={() => void replay(item.id)}>
-                          Replay
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <Table
+          rows={dlq.data?.items}
+          empty="The DLQ is empty."
+          head={
+            <>
+              <th>When</th>
+              <th>Consumer / topic</th>
+              <th>Event</th>
+              <th>Error</th>
+              <th aria-label="Actions" />
+            </>
+          }
+        >
+          {(item) => (
+            <tr key={item.id} data-testid="admin-dlq-row">
+              <td className="small">{fmtDateTime(item.createdAt)}</td>
+              <td className="small">
+                {item.consumer}
+                <div className="tiny muted">
+                  {item.topic}#{item.partition}@{item.offset}
+                </div>
+              </td>
+              <td className="small">{item.eventType ?? '—'}</td>
+              <td className="small" style={{ maxWidth: 360, overflowWrap: 'anywhere' }}>
+                {item.error}
+              </td>
+              <td className="right">
+                {item.replayedAt ? (
+                  <span className="chip grey">replayed</span>
+                ) : (
+                  <button className="btn small" onClick={() => void replay(item.id)}>
+                    Replay
+                  </button>
+                )}
+              </td>
+            </tr>
+          )}
+        </Table>
       </Card>
       <Card title="Audit log">
         {audit.error ? <ErrorNotice error={audit.error} /> : null}
-        {audit.loading && !audit.items.length ? (
-          <Loading />
-        ) : audit.items.length === 0 ? (
-          <Empty>No admin actions yet.</Empty>
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th>Admin</th>
-                  <th>Action</th>
-                  <th>Target</th>
-                  <th>Change</th>
-                </tr>
-              </thead>
-              <tbody>
-                {audit.items.map((item) => (
-                  <tr key={item.id} data-testid="admin-audit-row">
-                    <td className="small">{fmtDateTime(item.createdAt)}</td>
-                    <td className="small">{item.adminName ?? item.adminUserId}</td>
-                    <td>
-                      <span className="chip">{item.action}</span>
-                    </td>
-                    <td className="small mono">
-                      {item.targetType}:{item.targetId}
-                    </td>
-                    <td className="small">
-                      {item.reason && <div>{item.reason}</div>}
-                      <details className="json">
-                        <summary>before / after</summary>
-                        <pre>{JSON.stringify({ before: item.before, after: item.after }, null, 2)}</pre>
-                      </details>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <Table
+          rows={audit.loading && !audit.items.length ? undefined : audit.items}
+          empty={<Empty>No admin actions yet.</Empty>}
+          head={
+            <>
+              <th>When</th>
+              <th>Admin</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Change</th>
+            </>
+          }
+        >
+          {(item) => (
+            <tr key={item.id} data-testid="admin-audit-row">
+              <td className="small">{fmtDateTime(item.createdAt)}</td>
+              <td className="small">{item.adminName ?? item.adminUserId}</td>
+              <td>
+                <span className="chip">{item.action}</span>
+              </td>
+              <td className="small mono">
+                {item.targetType}:{item.targetId}
+              </td>
+              <td className="small">
+                {item.reason && <div>{item.reason}</div>}
+                <details className="json">
+                  <summary>before / after</summary>
+                  <pre>{JSON.stringify({ before: item.before, after: item.after }, null, 2)}</pre>
+                </details>
+              </td>
+            </tr>
+          )}
+        </Table>
         <Pager hasMore={audit.hasMore} loading={audit.loading} onMore={audit.loadMore} />
       </Card>
     </div>
@@ -1023,18 +914,18 @@ function Ops() {
 }
 
 const TABS = [
-  { id: 'races', label: 'Races' },
-  { id: 'markets', label: 'Markets' },
-  { id: 'programme', label: 'Programme' },
-  { id: 'seasons', label: 'Seasons' },
-  { id: 'users', label: 'Users' },
-  { id: 'ops', label: 'DLQ & audit' },
+  ['races', 'Races'],
+  ['markets', 'Markets'],
+  ['programme', 'Programme'],
+  ['seasons', 'Seasons'],
+  ['users', 'Users'],
+  ['ops', 'DLQ & audit'],
 ] as const;
 
 export function AdminPage() {
   const session = useSession();
   const { query } = useLocation();
-  const tab = TABS.find((t) => t.id === query.get('tab'))?.id ?? 'races';
+  const tab = TABS.find(([id]) => id === query.get('tab'))?.[0] ?? 'races';
   if (session.status === 'loading') return <Loading />;
   if (!session.user) return <SignInPrompt message="Sign in as an administrator." />;
   if (session.user.role !== 'ADMIN') {
@@ -1047,24 +938,13 @@ export function AdminPage() {
   }
   return (
     <div className="stack" style={{ gap: 16 }}>
-      <div className="page-head" style={{ marginBottom: 0 }}>
-        <div>
-          <div className="eyebrow">Operations</div>
-          <h1>Admin</h1>
-          <p>Every write is audited. Sealed scripts stay sealed until a race finishes, for admins too.</p>
-        </div>
-      </div>
-      <div className="tabs">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={tab === t.id ? 'active' : ''}
-            onClick={() => setQuery({ tab: t.id === 'races' ? null : t.id })}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <PageHead
+        flush
+        eyebrow="Operations"
+        title="Admin"
+        text="Every write is audited. Sealed scripts stay sealed until a race finishes, for admins too."
+      />
+      <Tabs options={TABS} value={tab} onChange={(id) => setQuery({ tab: id === 'races' ? null : id })} />
       {tab === 'races' && (
         <div className="admin-grid">
           <ScheduleRace />

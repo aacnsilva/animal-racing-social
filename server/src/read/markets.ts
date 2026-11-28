@@ -1,30 +1,13 @@
 import { many, one, type Queryable, type Row } from '../lib/db.ts';
-import { entrantKey } from '../lib/ids.ts';
 import type { Redis } from '../lib/redis.ts';
-import { readPrice } from './prices.ts';
+import { readPrice, storedSelections } from './prices.ts';
 
 const LIVE_STATUSES = new Set(['PENDING', 'OPEN', 'SUSPENDED', 'CLOSED']);
 
 async function marketJson(db: Queryable, redis: Redis, row: Row) {
-  let selections: { selectionId: string; entrantId: string; price: number; probability: number }[];
-  let priceVersion: number = row.price_version;
-  if (LIVE_STATUSES.has(row.status)) {
-    const price = await readPrice(redis, db, row.market_id);
-    selections = price?.selections ?? [];
-    priceVersion = price?.version ?? priceVersion;
-  } else {
-    const rows = await many(
-      db,
-      'SELECT selection_id, entrant_id, price, probability FROM market.selections WHERE market_id = $1 ORDER BY entrant_id',
-      [row.market_id],
-    );
-    selections = rows.map((s) => ({
-      selectionId: s.selection_id,
-      entrantId: entrantKey(s.entrant_id),
-      price: s.price,
-      probability: s.probability,
-    }));
-  }
+  const price = LIVE_STATUSES.has(row.status) ? await readPrice(redis, db, row.market_id) : undefined;
+  const selections = price === undefined ? await storedSelections(db, row.market_id) : (price?.selections ?? []);
+  const priceVersion: number = price?.version ?? row.price_version;
   return {
     id: row.market_id,
     raceId: row.race_id,

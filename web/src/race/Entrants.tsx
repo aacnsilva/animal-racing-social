@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { Form, Lane } from '../components/ui';
+import { Form, Lane, Panel } from '../components/ui';
 import { fmtPrice, fmtStat, SPECIES_ICON, TEMPERAMENT_LABEL, titleCase } from '../lib/format';
 import { Link } from '../lib/router';
 import type { Entrant, Market } from '../lib/types';
@@ -8,11 +8,7 @@ function EntrantsInner({ entrants, winMarket }: { entrants: Entrant[]; winMarket
   const prices = new Map((winMarket?.selections ?? []).map((s) => [s.entrantId, s]));
   const sorted = entrants.toSorted((a, b) => a.lane - b.lane);
   return (
-    <section className="card">
-      <div className="card-head">
-        <h2>Runners</h2>
-        <span className="small muted">Stats snapshotted when the race was scheduled</span>
-      </div>
+    <Panel title="Runners" note="Stats snapshotted when the race was scheduled">
       <div className="table-wrap">
         <table className="table">
           <thead>
@@ -65,7 +61,7 @@ function EntrantsInner({ entrants, winMarket }: { entrants: Entrant[]; winMarket
           </tbody>
         </table>
       </div>
-    </section>
+    </Panel>
   );
 }
 

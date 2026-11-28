@@ -90,15 +90,6 @@ export function useNow(intervalMs = 1000): number {
   return now;
 }
 
-export function useInterval(callback: () => void, ms: number | null): void {
-  const tick = useEffectEvent(callback);
-  useEffect(() => {
-    if (ms === null) return undefined;
-    const id = setInterval(() => tick(), ms);
-    return () => clearInterval(id);
-  }, [ms]);
-}
-
 export type Paged<T> = {
   items: T[];
   loading: boolean;
@@ -182,16 +173,4 @@ export function writeLocal(key: string, value: unknown): void {
   } catch {
     return;
   }
-}
-
-export function useMediaQuery(query: string): boolean {
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      const list = window.matchMedia(query);
-      list.addEventListener('change', listener);
-      return () => list.removeEventListener('change', listener);
-    },
-    [query],
-  );
-  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches);
 }

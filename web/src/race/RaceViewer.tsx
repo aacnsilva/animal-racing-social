@@ -17,42 +17,27 @@ const CAMERAS: { mode: CameraMode; label: string; short: string }[] = [
 const noopSubscribe = () => () => undefined;
 
 function buildStaticSource(entrants: Entrant[], finished: boolean, totalLength: number): FrameSource {
-  if (finished) {
-    return new StaticPlayback(
-      entrants.map((e) => ({
-        id: e.entrantId,
-        lane: e.lane,
-        dist: e.result
-          ? e.result.resultStatus === 'FINISHED' || e.result.resultStatus === 'DISQUALIFIED'
-            ? totalLength
-            : e.result.distanceCovered
-          : 0,
-        state:
-          e.result && (e.result.resultStatus === 'DNF' || e.result.resultStatus === 'NON_RUNNER')
-            ? 'DNF'
-            : e.result
-              ? 'FINISHED'
-              : 'RUNNING',
-        pos: e.result?.officialPosition,
-      })),
-    );
-  }
-  return new StaticPlayback(entrants.map((e) => ({ id: e.entrantId, lane: e.lane })));
+  if (!finished) return new StaticPlayback(entrants.map((e) => ({ id: e.entrantId, lane: e.lane })));
+  return new StaticPlayback(
+    entrants.map(({ entrantId, lane, result }) => {
+      const status = result?.resultStatus;
+      const out = status === 'DNF' || status === 'NON_RUNNER';
+      return {
+        id: entrantId,
+        lane,
+        dist: !result ? 0 : out ? result.distanceCovered : totalLength,
+        state: !result ? 'RUNNING' : out ? 'DNF' : 'FINISHED',
+        pos: result?.officialPosition,
+      };
+    }),
+  );
 }
 
 function ReplayBar({ replay, onExit }: { replay: ReplayPlayback; onExit: () => void }) {
-  const position = useSyncExternalStore(
-    (listener) => replay.subscribe(listener),
-    () => Math.floor(replay.positionMs / 250),
-  );
-  const playing = useSyncExternalStore(
-    (listener) => replay.subscribe(listener),
-    () => replay.isPlaying,
-  );
-  const speed = useSyncExternalStore(
-    (listener) => replay.subscribe(listener),
-    () => replay.speed,
-  );
+  const subscribe = (listener: () => void) => replay.subscribe(listener);
+  const position = useSyncExternalStore(subscribe, () => Math.floor(replay.positionMs / 250));
+  const playing = useSyncExternalStore(subscribe, () => replay.isPlaying);
+  const speed = useSyncExternalStore(subscribe, () => replay.speed);
   return (
     <div className="replay-bar">
       <button
@@ -96,7 +81,6 @@ export function RaceViewer({
   displayTick,
   feed,
   now,
-  replayAvailable,
   replayLoading,
   onWatchReplay,
   onExitReplay,
@@ -110,7 +94,6 @@ export function RaceViewer({
   displayTick: RaceTick | null;
   feed: FeedItem[];
   now: number;
-  replayAvailable: boolean;
   replayLoading: boolean;
   onWatchReplay: () => void;
   onExitReplay: () => void;
@@ -340,23 +323,10 @@ export function RaceViewer({
           </div>
         </div>
       )}
-      {finished && !replay && !hasLiveTick && (
-        <div className="hud-center">
+      {finished && !replay && (
+        <div className="hud-center" style={hasLiveTick ? { placeItems: 'end center', paddingBottom: 60 } : undefined}>
           <div className="stack" style={{ gap: 8, alignItems: 'center' }}>
-            <b>Race finished</b>
-            {replayAvailable ? (
-              <button className="btn primary" onClick={onWatchReplay} disabled={replayLoading}>
-                {replayLoading ? <Spinner /> : '▶'} Watch replay
-              </button>
-            ) : (
-              <span className="small muted">Replay no longer available</span>
-            )}
-          </div>
-        </div>
-      )}
-      {finished && !replay && hasLiveTick && replayAvailable && (
-        <div className="hud-center" style={{ placeItems: 'end center', paddingBottom: 60 }}>
-          <div>
+            {!hasLiveTick && <b>Race finished</b>}
             <button className="btn primary" onClick={onWatchReplay} disabled={replayLoading}>
               {replayLoading ? <Spinner /> : '▶'} Watch replay
             </button>

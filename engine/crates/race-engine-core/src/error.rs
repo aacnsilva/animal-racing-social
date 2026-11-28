@@ -24,3 +24,9 @@ impl fmt::Display for EngineError {
 }
 
 impl std::error::Error for EngineError {}
+
+impl From<EngineError> for String {
+    fn from(err: EngineError) -> String {
+        err.to_string()
+    }
+}

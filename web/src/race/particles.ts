@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export type ParticleStyle = {
+type ParticleStyle = {
   color: string;
   size: number;
   grow: number;

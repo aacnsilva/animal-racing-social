@@ -1,12 +1,8 @@
+import { readLocal, writeLocal } from '../lib/hooks';
+
 const KEY = 'ars.play.muted';
 
-export function readMuted(): boolean {
-  try {
-    return localStorage.getItem(KEY) === '1';
-  } catch {
-    return false;
-  }
-}
+export const readMuted = () => Boolean(readLocal<unknown>(KEY, false));
 
 export class Sound {
   muted = readMuted();
@@ -41,13 +37,8 @@ export class Sound {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
-    try {
-      localStorage.setItem(KEY, muted ? '1' : '0');
-    } catch {
-      return;
-    } finally {
-      if (this.master) this.master.gain.value = muted ? 0 : 0.5;
-    }
+    writeLocal(KEY, muted);
+    if (this.master) this.master.gain.value = muted ? 0 : 0.5;
   }
 
   private tone(frequency: number, duration: number, type: OscillatorType, volume: number, delay = 0, slide = 0): void {

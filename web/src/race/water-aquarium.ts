@@ -1,28 +1,28 @@
 import * as THREE from 'three';
 import type { TrackPath } from '../lib/track';
-import { loft } from './kit';
+import { loft, type PaintFn } from './kit';
 import {
   Batch,
   blob,
   fbm3,
+  fishGeometry,
   ground,
   instanced,
   panel,
   prep,
   rockPaint,
+  school,
   deepInfield,
   trackBand,
   trackSkirt,
   trackStrip,
   trackTube,
   xf,
-  type PaintFn,
   type Placement,
-  type Rect,
 } from './water-props';
-import { addAnemones, addCorals, addFish, addGrass, addKelp, addRocks, reefMaterials } from './water-reef';
+import { addKelp, populateReef, reefMaterials } from './water-reef';
 import { glassMaterial } from './water-shaders';
-import { Stage, planeSurface, sunFrom, type VenueHints } from './water-stage';
+import { Stage, planeSurface, rectSides, sunFrom, grow, type Venue } from './water-stage';
 import { gravelTextures, hallWallTexture, posterTexture, sandTextures } from './water-textures';
 
 const HEIGHT = 15;
@@ -151,14 +151,8 @@ function chest(): THREE.BufferGeometry {
   return b.build();
 }
 
-export function buildAquarium(track: TrackPath, random: () => number): { stage: Stage; hints: VenueHints } {
-  const margin = 7;
-  const rect: Rect = {
-    minX: track.minX - margin,
-    maxX: track.maxX + margin,
-    minZ: track.minZ - margin,
-    maxZ: track.maxZ + margin,
-  };
+export function buildAquarium(track: TrackPath, random: () => number): Venue {
+  const rect = grow(track, 7);
   const width = rect.maxX - rect.minX;
   const depth = rect.maxZ - rect.minZ;
   const cx = (rect.minX + rect.maxX) / 2;
@@ -183,35 +177,25 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
   });
   stage.envIntensity = 0.18;
 
-  const gravel = gravelTextures(3);
-  stage.keep(gravel.map);
-  stage.keep(gravel.normalMap);
+  const gravel = stage.keepSet(gravelTextures(3));
   stage.mesh(
     ground(rect, 0, 1 / 3.2),
     stage.standard({ map: gravel.map, normalMap: gravel.normalMap, roughness: 1 }, { detail: 0.45, detailScale: 0.06 }),
     'receive',
   );
 
-  const sand = sandTextures(11, 5);
-  stage.keep(sand.map);
-  stage.keep(sand.normalMap);
+  const sand = stage.keepSet(sandTextures(11, 5));
   const course = new Batch();
-  course.copy(
-    trackStrip(track, track.innerOffset() - 0.9, track.outerOffset() + 0.9, 0.03, 0.03, 1.5, 1 / 5, '#e9dfc6'),
-  );
-  course.copy(
-    trackStrip(track, track.innerOffset() - 1.6, track.innerOffset() - 0.9, 0.0, 0.03, 1.5, 1 / 5, '#d9cdb0'),
-  );
-  course.copy(
-    trackStrip(track, track.outerOffset() + 0.9, track.outerOffset() + 1.6, 0.03, 0.0, 1.5, 1 / 5, '#d9cdb0'),
-  );
+  course.copy(trackStrip(track, track.innerOffset() - 0.9, track.outerOffset() + 0.9, 0.03, 0.03, 1 / 5, '#e9dfc6'));
+  course.copy(trackStrip(track, track.innerOffset() - 1.6, track.innerOffset() - 0.9, 0.0, 0.03, 1 / 5, '#d9cdb0'));
+  course.copy(trackStrip(track, track.outerOffset() + 0.9, track.outerOffset() + 1.6, 0.03, 0.0, 1 / 5, '#d9cdb0'));
   if (track.maxY > 0.05) {
-    course.copy(trackSkirt(track, track.innerOffset() - 1.6, 0, -1, 1.5, 1 / 5, '#cbbf9f'));
-    course.copy(trackSkirt(track, track.outerOffset() + 1.6, 0, 1, 1.5, 1 / 5, '#cbbf9f'));
+    course.copy(trackSkirt(track, track.innerOffset() - 1.6, 0, -1, 1 / 5, '#cbbf9f'));
+    course.copy(trackSkirt(track, track.outerOffset() + 1.6, 0, 1, 1 / 5, '#cbbf9f'));
   }
   for (let lane = 1; lane < track.lanes; lane += 1) {
     const offset = track.laneOffset(lane) + 0.7;
-    course.copy(trackStrip(track, offset - 0.06, offset + 0.06, 0.045, 0.045, 1.5, 1 / 5, '#ffffff'));
+    course.copy(trackStrip(track, offset - 0.06, offset + 0.06, 0.045, 0.045, 1 / 5, '#ffffff'));
   }
   stage.mesh(
     course.build(),
@@ -222,7 +206,7 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
   const glow = new Batch();
   const led = new THREE.Color(0.35, 2.3, 2.7);
   for (const lateral of [track.innerOffset() - 0.45, track.outerOffset() + 0.45]) {
-    glow.copy(trackTube(track, lateral, () => 0.12, 0.06, 5, 1.5, 1, led));
+    glow.copy(trackTube(track, lateral, () => 0.12, 0.06, 5, 1, led));
   }
 
   const frame = new Batch();
@@ -231,80 +215,29 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
   const hallWalls = new Batch();
   const hallFloor = new Batch();
   const posters = new Batch();
-  const sides = [
-    { length: width, x: cx, z: rect.minZ, ry: 0, nx: 0, nz: 1 },
-    { length: width, x: cx, z: rect.maxZ, ry: Math.PI, nx: 0, nz: -1 },
-    { length: depth, x: rect.minX, z: cz, ry: Math.PI / 2, nx: 1, nz: 0 },
-    { length: depth, x: rect.maxX, z: cz, ry: -Math.PI / 2, nx: -1, nz: 0 },
-  ];
+  const sides = rectSides(rect);
   const people: Placement[] = [];
   for (const side of sides) {
-    const ux = Math.cos(side.ry);
-    const uz = -Math.sin(side.ry);
-    glass.copy(panel(side.length, HEIGHT - BASE, side.length, 1, xf(side.x, (HEIGHT + BASE) / 2, side.z, side.ry)));
-    frame.box(
-      side.length + 1,
-      BASE + 0.1,
-      1.1,
-      '#1c2228',
-      side.x - side.nx * 0.35,
-      BASE / 2 - 0.05,
-      side.z - side.nz * 0.35,
-      side.ry,
-    );
-    frame.box(side.length + 1, 0.45, 0.6, steel, side.x - side.nx * 0.2, HEIGHT + 0.1, side.z - side.nz * 0.2, side.ry);
-    frame.copy(
-      panel(
-        side.length,
-        BASE,
-        side.length / 3,
-        BASE / 3,
-        xf(side.x + side.nx * 0.02, BASE / 2, side.z + side.nz * 0.02, side.ry),
-        '#39424a',
-      ),
-    );
+    glass.copy(panel(side.length, HEIGHT - BASE, side.length, 1, side.at(0, 0, (HEIGHT + BASE) / 2)));
+    frame.add(new THREE.BoxGeometry(side.length + 1, BASE + 0.1, 1.1), '#1c2228', side.at(0, 0.35, BASE / 2 - 0.05));
+    frame.add(new THREE.BoxGeometry(side.length + 1, 0.45, 0.6), steel, side.at(0, 0.2, HEIGHT + 0.1));
+    frame.copy(panel(side.length, BASE, side.length / 3, BASE / 3, side.at(0, -0.02, BASE / 2), '#39424a'));
     const columns = Math.max(2, Math.round(side.length / 16));
     for (let i = 0; i <= columns; i += 1) {
       const t = -side.length / 2 + (i * side.length) / columns;
-      frame.box(
-        0.4,
-        HEIGHT - BASE,
-        0.5,
-        steel,
-        side.x + ux * t - side.nx * 0.3,
-        (HEIGHT + BASE) / 2,
-        side.z + uz * t - side.nz * 0.3,
-        side.ry,
-      );
+      frame.add(new THREE.BoxGeometry(0.4, HEIGHT - BASE, 0.5), steel, side.at(t, 0.3, (HEIGHT + BASE) / 2));
     }
     const hallLength = side.length + HALL * 2;
     const bays = Math.round(hallLength / 7);
-    hallWalls.copy(
-      panel(
-        hallLength,
-        HALL_HEIGHT,
-        bays,
-        1,
-        xf(side.x - side.nx * HALL, HALL_HEIGHT / 2, side.z - side.nz * HALL, side.ry),
-      ),
-    );
-    hallFloor.copy(
-      panel(
-        hallLength,
-        ROOF - HALL_HEIGHT,
-        1,
-        1,
-        xf(side.x - side.nx * HALL, (ROOF + HALL_HEIGHT) / 2, side.z - side.nz * HALL, side.ry),
-        '#06090c',
-      ),
-    );
+    hallWalls.copy(panel(hallLength, HALL_HEIGHT, bays, 1, side.at(0, HALL, HALL_HEIGHT / 2)));
+    hallFloor.copy(panel(hallLength, ROOF - HALL_HEIGHT, 1, 1, side.at(0, HALL, (ROOF + HALL_HEIGHT) / 2), '#06090c'));
     const strip = new THREE.PlaneGeometry(hallLength, HALL, 1, 6);
     strip.rotateX(-Math.PI / 2);
     const floorPiece = prep(strip, (out, p) => {
       const near = 1 - (p.z + HALL / 2) / HALL;
       out.setRGB(0.012 + near * near * 0.05, 0.016 + near * near * 0.15, 0.022 + near * near * 0.2);
     });
-    floorPiece.applyMatrix4(xf(side.x - side.nx * (HALL / 2), 0, side.z - side.nz * (HALL / 2), side.ry + Math.PI));
+    floorPiece.applyMatrix4(side.at(0, HALL / 2, 0, side.ry + Math.PI));
     hallFloor.copy(floorPiece);
     for (let i = 0; i < bays; i += 1) {
       if (i % 2) continue;
@@ -313,19 +246,14 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
       const poster = new THREE.PlaneGeometry(1.5, 3);
       const uv = poster.getAttribute('uv');
       for (let k = 0; k < uv.count; k += 1) uv.setX(k, (pick + uv.getX(k)) / 4);
-      posters.add(
-        poster,
-        '#ffffff',
-        xf(side.x - side.nx * (HALL - 0.05) + ux * t, 2.6, side.z - side.nz * (HALL - 0.05) + uz * t, side.ry),
-      );
+      posters.add(poster, '#ffffff', side.at(t, HALL - 0.05, 2.6));
     }
     for (let t = -side.length / 2 + 1; t < side.length / 2 - 1; t += 1.05) {
       if (random() < 0.5) continue;
       const back = 0.9 + random() * random() * 7;
       people.push({
-        x: side.x + ux * t - side.nx * back,
+        ...side.point(t, back),
         y: 0,
-        z: side.z + uz * t - side.nz * back,
         scale: random() < 0.15 ? 0.62 + random() * 0.15 : 0.92 + random() * 0.18,
         rot: side.ry + (random() - 0.5) * 0.7,
       });
@@ -419,45 +347,20 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
   stage.mesh(hero.build(), materials.rock, 'both');
 
   const density = track.lapLength / 520;
-  addRocks(
-    stage,
-    materials,
-    [
-      ...trackBand(track, random, Math.round(46 * density), true, 2.2, 6.2),
-      ...trackBand(track, random, Math.round(46 * density), false, 3, 13, true),
-    ],
-    0.75,
+  populateReef(stage, materials, {
+    density,
     moss,
-  );
-  addCorals(
-    stage,
-    materials,
-    [
-      ...trackBand(track, random, Math.round(70 * density), true, 2, 6.4),
-      ...trackBand(track, random, Math.round(80 * density), false, 2.6, 12, true),
-    ],
-    1.25,
-  );
-  addAnemones(stage, materials, [
-    ...trackBand(track, random, Math.round(26 * density), true, 1.9, 5),
-    ...trackBand(track, random, Math.round(26 * density), false, 2.2, 8),
-  ]);
-  addGrass(
-    stage,
-    materials,
-    [
-      ...trackBand(track, random, Math.round(90 * density), true, 1.9, 6.4),
-      ...trackBand(track, random, Math.round(110 * density), false, 2.2, 15),
-    ],
-    1.5,
-  );
+    rocks: { out: [46, 2.2, 6.2], in: [46, 3, 13, true], size: 0.75 },
+    corals: { out: [70, 2, 6.4], in: [80, 2.6, 12, true], size: 1.25 },
+    anemones: { out: [26, 1.9, 5], in: [26, 2.2, 8] },
+    grass: { out: [90, 1.9, 6.4], in: [110, 2.2, 15], height: 1.5 },
+  });
   const tall = deepInfield(track, random, Math.round(40 * density), 32);
   for (const side of sides) {
     for (let t = -side.length / 2 + 3; t < side.length / 2 - 3; t += 4 + random() * 9) {
       tall.push({
-        x: side.x + Math.cos(side.ry) * t + side.nx * 1.2,
+        ...side.point(t, -1.2),
         y: 0,
-        z: side.z - Math.sin(side.ry) * t + side.nz * 1.2,
         scale: 0.5 + random() * 0.35,
         rot: random() * 6,
       });
@@ -465,36 +368,25 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
   }
   addKelp(stage, materials, tall, 8);
 
-  const schoolCentres = trackBand(track, random, 5, false, 6, 16).map((p) => ({ x: p.x, z: p.z }));
-  addFish(
-    stage,
-    materials,
-    { back: '#f07a1c', belly: '#ffd9a0', stripe: '#fdfdf8' },
-    {
-      centres: schoolCentres,
+  stage.group.add(
+    school(fishGeometry('#f07a1c', '#ffd9a0', '#fdfdf8'), materials.fish, random, {
+      centres: trackBand(track, random, 5, false, 6, 16),
       perSchool: 18,
-      minY: 4,
-      maxY: LEVEL - 3,
+      y: [4, LEVEL - 3],
       radius: [7, 15],
       size: [0.7, 1.2],
       speed: [1.4, 2.6],
       colors: ['#ffffff', '#ffe9c9', '#ffd0d0'],
-    },
-  );
-  addFish(
-    stage,
-    materials,
-    { back: '#1f55c9', belly: '#ffe45c', stripe: null },
-    {
-      centres: trackBand(track, random, 4, true, 1, 5).map((p) => ({ x: p.x, z: p.z })),
+    }),
+    school(fishGeometry('#1f55c9', '#ffe45c', null), materials.fish, random, {
+      centres: trackBand(track, random, 4, true, 1, 5),
       perSchool: 16,
-      minY: 6,
-      maxY: LEVEL - 2.5,
+      y: [6, LEVEL - 2.5],
       radius: [9, 20],
       size: [0.8, 1.5],
       speed: [1.2, 2.2],
       colors: ['#ffffff', '#d8ecff', '#fff3c0'],
-    },
+    }),
   );
 
   stage.surface(planeSurface(rect, LEVEL, 6), {
@@ -517,18 +409,5 @@ export function buildAquarium(track: TrackPath, random: () => number): { stage: 
   ];
   stage.bubbles(sources, 14);
 
-  return {
-    stage,
-    hints: {
-      fog: {
-        water: { color: '#1d7f93', near: 1, far: 95 },
-        air: { color: '#05080b', near: track.size * 2, far: track.size * 8 },
-      },
-      background: { water: '#1d7f93', air: '#04070a' },
-      sun: { direction: SUN.clone(), color: '#e6fbff', intensity: 1.6 },
-      ambient: { sky: '#3a8fa3', ground: '#3d3a30', intensity: 0.5 },
-      environmentIntensity: 0.18,
-      indoor: true,
-    },
-  };
+  return { stage, air: { color: '#05080b', near: track.size * 2, far: track.size * 8 }, backdrop: '#04070a' };
 }

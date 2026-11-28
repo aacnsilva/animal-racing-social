@@ -28,6 +28,11 @@ export function liveState(redis: Redis, raceId: string): Promise<LiveState | nul
   return getJson<LiveState>(redis, `race:${raceId}:state`);
 }
 
+export async function liveTick(redis: Redis, raceId: string): Promise<number | null> {
+  const state = await liveState(redis, raceId);
+  return state?.status === 'LIVE' ? state.tick : null;
+}
+
 const hex = (value: Buffer | null) => (value ? value.toString('hex') : null);
 
 export function raceJson(row: Row, live: LiveState | null = null) {
@@ -62,7 +67,7 @@ export function raceJson(row: Row, live: LiveState | null = null) {
   };
 }
 
-export async function entrantsJson(db: Queryable, raceId: string) {
+async function entrantsJson(db: Queryable, raceId: string) {
   const rows = await many(
     db,
     `SELECT e.entrant_id, e.lane, e.temperament AS entrant_temperament, e.stats_snapshot, e.official_position, e.as_run_position,

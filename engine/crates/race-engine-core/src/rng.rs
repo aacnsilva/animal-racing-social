@@ -103,29 +103,17 @@ impl Streams for SeededStreams {
     }
 }
 
-pub struct SharedStream<R: Rng> {
-    stream: Stream<R>,
-}
-
-impl<R: Rng> SharedStream<R> {
-    pub fn new(rng: R) -> SharedStream<R> {
-        SharedStream {
-            stream: Stream::new(rng),
-        }
-    }
-}
-
-impl<R: Rng> Streams for SharedStream<R> {
+impl<R: Rng> Streams for Stream<R> {
     type Source = R;
 
     #[inline]
     fn entrant(&mut self, _index: usize) -> &mut Stream<R> {
-        &mut self.stream
+        self
     }
 
     #[inline]
     fn incident(&mut self) -> &mut Stream<R> {
-        &mut self.stream
+        self
     }
 }
 

@@ -1,9 +1,18 @@
 import type { Server } from 'node:http';
 import type { Consumer, Kafka, Producer } from 'kafkajs';
+import type { Envelope } from '../gen/ars/v1/events.ts';
 import { envInt } from './config.ts';
 import { createPool, type Pool } from './db.ts';
-import { healthServer } from './http.ts';
-import { createKafka, createProducer } from './kafka.ts';
+import { healthServer, serve, type Router } from './http.ts';
+import {
+  createKafka,
+  createProducer,
+  runConsumer,
+  type ConsumerOptions,
+  type Handler,
+  type PayloadCase,
+  type PayloadOf,
+} from './kafka.ts';
 import { errorFields, log } from './log.ts';
 import { startOutboxRelay, type OutboxSchema } from './outbox.ts';
 import { connectRedis, type Redis } from './redis.ts';
@@ -17,7 +26,26 @@ export type Runtime = {
   redis: Redis;
   consumers: Consumer[];
   onStop: (fn: () => Promise<void> | void) => void;
+  consume: (
+    groupId: string,
+    topics: string[],
+    handlers: Handlers,
+    options?: Partial<Omit<ConsumerOptions, 'groupId' | 'topics' | 'handler'>>,
+  ) => Promise<void>;
+  serve: (router: Router, port: number) => Server;
 };
+
+export type Handlers = { [C in PayloadCase]?: (value: PayloadOf<C>, envelope: Envelope) => Promise<unknown> };
+
+function invoke<C extends PayloadCase>(handlers: Handlers, kind: C, value: PayloadOf<C>, envelope: Envelope) {
+  return handlers[kind]?.(value, envelope);
+}
+
+export function dispatch(handlers: Handlers): Handler {
+  return async (envelope) => {
+    if (envelope.payload) await invoke(handlers, envelope.payload.$case, envelope.payload.value, envelope);
+  };
+}
 
 export async function bootstrap(
   name: string,
@@ -38,7 +66,24 @@ export async function bootstrap(
       return true;
     });
   }
-  const runtime: Runtime = { name, pool, kafka, producer, redis, consumers, onStop: (fn) => stops.push(fn) };
+  const runtime: Runtime = {
+    name,
+    pool,
+    kafka,
+    producer,
+    redis,
+    consumers,
+    onStop: (fn) => stops.push(fn),
+    consume: async (groupId, topics, handlers, consumerOptions) => {
+      const handler = dispatch(handlers);
+      consumers.push(await runConsumer({ kafka, pool, groupId, topics, handler, concurrency: 6, ...consumerOptions }));
+    },
+    serve: (router, port) => {
+      const server = serve(router, envInt('PORT', port));
+      stops.push(() => void server.close());
+      return server;
+    },
+  };
   let stopping = false;
   const shutdown = async (signal: string) => {
     if (stopping) return;

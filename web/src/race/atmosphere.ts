@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/examples/jsm/objects/Sky.js';
+import { canvasTexture, sunVector } from './kit';
 
 export type Look = {
   elevation: number;
@@ -91,8 +92,6 @@ const LOOKS: Record<string, Partial<Look>> = {
   OPEN_SEA: { elevation: 55, azimuth: 150, turbidity: 3, clouds: 0.3, sunIntensity: 3, ambient: 1 },
 };
 
-export const lookFor = (surface: string): Look => ({ ...BASE, ...LOOKS[surface] });
-
 export type Atmosphere = {
   look: Look;
   sunDirection: THREE.Vector3;
@@ -105,6 +104,9 @@ export type Atmosphere = {
   dispose: () => void;
 };
 
+const halfColor = (buffer: Uint16Array, i: number) =>
+  new THREE.Color(...[0, 1, 2].map((k) => THREE.DataUtils.fromHalfFloat(buffer[i + k])));
+
 function readTexel(
   renderer: THREE.WebGLRenderer,
   target: THREE.WebGLCubeRenderTarget,
@@ -114,11 +116,7 @@ function readTexel(
 ) {
   const buffer = new Uint16Array(4);
   renderer.readRenderTargetPixels(target, x, y, 1, 1, buffer, face);
-  return new THREE.Color(
-    THREE.DataUtils.fromHalfFloat(buffer[0]),
-    THREE.DataUtils.fromHalfFloat(buffer[1]),
-    THREE.DataUtils.fromHalfFloat(buffer[2]),
-  );
+  return halfColor(buffer, 0);
 }
 
 function readHorizon(renderer: THREE.WebGLRenderer, target: THREE.WebGLCubeRenderTarget): [THREE.Color, THREE.Color][] {
@@ -128,14 +126,7 @@ function readHorizon(renderer: THREE.WebGLRenderer, target: THREE.WebGLCubeRende
   const height = 21;
   const buffer = new Uint16Array(width * height * 4);
   const pairs: [THREE.Color, THREE.Color][] = [];
-  const texel = (x: number, y: number) => {
-    const i = ((y - bottom) * width + (x - left)) * 4;
-    return new THREE.Color(
-      THREE.DataUtils.fromHalfFloat(buffer[i]),
-      THREE.DataUtils.fromHalfFloat(buffer[i + 1]),
-      THREE.DataUtils.fromHalfFloat(buffer[i + 2]),
-    );
-  };
+  const texel = (x: number, y: number) => halfColor(buffer, ((y - bottom) * width + (x - left)) * 4);
   for (const face of [0, 1, 4, 5]) {
     renderer.readRenderTargetPixels(target, left, bottom, width, height, buffer, face);
     for (const x of [40, 128, 216]) pairs.push([texel(x, 118), texel(x, 138)]);
@@ -152,13 +143,10 @@ export function bakeAtmosphere(
   facing: number | null,
   lite: boolean,
 ): Atmosphere {
-  const look = lookFor(surface);
-  const elevation = THREE.MathUtils.degToRad(look.elevation);
-  const azimuth = facing ?? THREE.MathUtils.degToRad(look.azimuth);
-  const sunDirection = new THREE.Vector3(
-    Math.cos(elevation) * Math.sin(azimuth),
-    Math.sin(elevation),
-    Math.cos(elevation) * Math.cos(azimuth),
+  const look: Look = { ...BASE, ...LOOKS[surface] };
+  const sunDirection = sunVector(
+    THREE.MathUtils.degToRad(look.elevation),
+    facing ?? THREE.MathUtils.degToRad(look.azimuth),
   );
   const sky = new Sky();
   sky.scale.setScalar(1000);
@@ -241,20 +229,21 @@ export function bakeAtmosphere(
 }
 
 export function sunSprite(atmosphere: Atmosphere): THREE.Sprite {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const gradient = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-  gradient.addColorStop(0, 'rgba(255,255,255,1)');
-  gradient.addColorStop(0.07, 'rgba(255,255,255,1)');
-  gradient.addColorStop(0.12, 'rgba(255,255,255,0.3)');
-  gradient.addColorStop(0.35, 'rgba(255,255,255,0.04)');
-  gradient.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, size, size);
-  const map = new THREE.CanvasTexture(canvas);
+  const map = canvasTexture(
+    128,
+    128,
+    (ctx) => {
+      const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+      gradient.addColorStop(0, 'rgba(255,255,255,1)');
+      gradient.addColorStop(0.07, 'rgba(255,255,255,1)');
+      gradient.addColorStop(0.12, 'rgba(255,255,255,0.3)');
+      gradient.addColorStop(0.35, 'rgba(255,255,255,0.04)');
+      gradient.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, 128, 128);
+    },
+    1,
+  );
   const clear = 1 - atmosphere.look.clouds * 0.75;
   const material = new THREE.SpriteMaterial({
     map,

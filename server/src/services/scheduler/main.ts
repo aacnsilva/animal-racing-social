@@ -3,7 +3,7 @@ import { envInt } from '../../lib/config.ts';
 import { many, one, tx, type Client, type Queryable } from '../../lib/db.ts';
 import { entrantKey, newId } from '../../lib/ids.ts';
 import { raceEngine, type EntrantInput } from '../../lib/internal.ts';
-import { payload, payloadIn, runConsumer, Topics, type PayloadOf } from '../../lib/kafka.ts';
+import { payload, Topics, type Payload, type PayloadOf } from '../../lib/kafka.ts';
 import { errorFields, log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import { instruments } from '../../lib/instruments.ts';
@@ -51,6 +51,31 @@ type ScheduleRequest = {
   venueId?: string;
   fieldSize?: number;
 };
+
+const lifecycle = (client: Client, raceId: string, event: Payload) =>
+  enqueue(client, 'racing', Topics.raceLifecycle, raceId, event);
+
+function skip(reason: string, message: string, fields?: Record<string, unknown>): null {
+  log.warn(message, fields);
+  instruments.schedulerSkipped().add(1, { reason });
+  return null;
+}
+
+async function scriptEntrants(client: Client, raceId: string) {
+  const entrants = await many(
+    client,
+    `SELECT e.*, a.name FROM racing.race_entrants e JOIN stable.animals a USING (animal_id) WHERE e.race_id = $1 ORDER BY e.entrant_id`,
+    [raceId],
+  );
+  return entrants.map((entrant) => ({
+    entrantId: entrantKey(entrant.entrant_id),
+    animalId: entrant.animal_id,
+    lane: entrant.lane,
+    temperament: entrant.temperament,
+    stats: entrant.stats_snapshot,
+    name: entrant.name,
+  }));
+}
 
 async function seasonFor(client: Client, startAt: Date) {
   return one(
@@ -114,52 +139,35 @@ export async function scheduleRace(
     if (existing) return request.raceId;
   }
   const season = await seasonFor(client, request.startAt);
-  if (!season) {
-    log.warn('no season accepts this start time', { startAt: request.startAt });
-    instruments.schedulerSkipped().add(1, { reason: 'no_season' });
-    return null;
-  }
+  if (!season) return skip('no_season', 'no season accepts this start time', { startAt: request.startAt });
   const engine = await one(client, 'SELECT engine_version FROM racing.engine_versions WHERE is_active');
-  if (!engine) {
-    log.warn('no active engine version yet');
-    instruments.schedulerSkipped().add(1, { reason: 'no_engine' });
-    return null;
-  }
+  if (!engine) return skip('no_engine', 'no active engine version yet');
   const venue = await pickVenue(client, request.species, request.raceClass, request.venueId);
-  if (!venue) {
-    log.warn('no active venue', { species: request.species, raceClass: request.raceClass, venueId: request.venueId });
-    instruments.schedulerSkipped().add(1, { reason: 'no_venue' });
-    return null;
-  }
+  if (!venue)
+    return skip('no_venue', 'no active venue', {
+      species: request.species,
+      raceClass: request.raceClass,
+      venueId: request.venueId,
+    });
   const animals = await pickEntrants(client, request, programme);
-  if (animals.length < FIELD_MIN()) {
-    log.warn('not enough available animals', {
+  if (animals.length < FIELD_MIN())
+    return skip('not_enough_animals', 'not enough available animals', {
       species: request.species,
       startAt: request.startAt,
       available: animals.length,
     });
-    instruments.schedulerSkipped().add(1, { reason: 'not_enough_animals' });
-    return null;
-  }
-  const laneCount: number = venue.lanes;
-  const lanes = shuffle(Array.from({ length: laneCount }, (_, i) => i + 1));
-  const entrants = animals.map((animal, index) => ({
-    number: index + 1,
-    animal,
+  const lanes = shuffle(Array.from({ length: venue.lanes }, (_, i) => i + 1));
+  const inputs: EntrantInput[] = animals.map((animal, index) => ({
+    entrantId: entrantKey(index + 1),
+    animalId: animal.animal_id,
     lane: lanes[index],
+    temperament: animal.temperament,
     stats: {
       velocity: animal.cur_velocity,
       stamina: animal.cur_stamina,
       acceleration: animal.cur_acceleration,
       consistency: animal.cur_consistency,
     },
-  }));
-  const inputs: EntrantInput[] = entrants.map((entrant) => ({
-    entrantId: entrantKey(entrant.number),
-    animalId: entrant.animal.animal_id,
-    lane: entrant.lane,
-    temperament: entrant.animal.temperament,
-    stats: entrant.stats,
   }));
   const plan = await raceEngine.plan({
     venueId: venue.venue_id,
@@ -193,17 +201,10 @@ export async function scheduleRace(
       request.startAt,
     ],
   );
-  for (const entrant of entrants) {
+  for (const [index, input] of inputs.entries()) {
     await client.query(
       `INSERT INTO racing.race_entrants (race_id, entrant_id, animal_id, lane, temperament, stats_snapshot) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [
-        raceId,
-        entrant.number,
-        entrant.animal.animal_id,
-        entrant.lane,
-        entrant.animal.temperament,
-        JSON.stringify(entrant.stats),
-      ],
+      [raceId, index + 1, input.animalId, input.lane, input.temperament, JSON.stringify(input.stats)],
     );
   }
   await enqueue(
@@ -218,14 +219,7 @@ export async function scheduleRace(
       venueVersion: venue.version,
       laps: plan.laps,
       species: request.species,
-      entrants: inputs.map((input, index) => ({
-        entrantId: input.entrantId,
-        animalId: input.animalId,
-        lane: input.lane,
-        temperament: input.temperament,
-        stats: input.stats,
-        name: entrants[index].animal.name,
-      })),
+      entrants: inputs.map((input, index) => ({ ...input, name: animals[index].name })),
     }),
   );
   log.info('race scheduled', {
@@ -234,7 +228,7 @@ export async function scheduleRace(
     species: request.species,
     raceClass: request.raceClass,
     venue: venue.venue_id,
-    field: entrants.length,
+    field: inputs.length,
   });
   return raceId;
 }
@@ -325,27 +319,17 @@ async function lockAndExpire(runtime: Runtime): Promise<void> {
         client,
         `UPDATE racing.races SET status = 'LOCKED' WHERE status = 'OPEN' AND betting_closes_at <= now() RETURNING race_id`,
       );
-      for (const row of locked)
-        await enqueue(
-          client,
-          'racing',
-          Topics.raceLifecycle,
-          row.race_id,
-          payload('raceLocked', { raceId: row.race_id }),
-        );
+      for (const row of locked) await lifecycle(client, row.race_id, payload('raceLocked', { raceId: row.race_id }));
       const unsealed = await many(
         client,
         `UPDATE racing.races SET status = 'CANCELLED', cancelled_reason = 'SCRIPT_NOT_SEALED' WHERE status = 'SCHEDULED' AND betting_closes_at <= now() RETURNING race_id`,
       );
-      for (const row of unsealed) {
-        await enqueue(
+      for (const row of unsealed)
+        await lifecycle(
           client,
-          'racing',
-          Topics.raceLifecycle,
           row.race_id,
           payload('raceCancelled', { raceId: row.race_id, reason: 'SCRIPT_NOT_SEALED' }),
         );
-      }
       activeSpan()?.setAttributes({ 'ars.locked': locked.length, 'ars.unsealed_cancelled': unsealed.length });
     }),
   );
@@ -389,16 +373,10 @@ async function onSealed(runtime: Runtime, sealed: PayloadOf<'scriptSealed'>): Pr
   await tx(runtime.pool, async (client) => {
     const race = await one(client, 'SELECT * FROM racing.races WHERE race_id = $1 FOR UPDATE', [sealed.raceId]);
     if (!race || race.status !== 'SCHEDULED') return;
-    const entrants = await many(
-      client,
-      `SELECT e.*, a.name FROM racing.race_entrants e JOIN stable.animals a USING (animal_id) WHERE e.race_id = $1 ORDER BY e.entrant_id`,
-      [sealed.raceId],
-    );
+    const entrants = await scriptEntrants(client, sealed.raceId);
     await client.query(`UPDATE racing.races SET status = 'OPEN' WHERE race_id = $1`, [sealed.raceId]);
-    await enqueue(
+    await lifecycle(
       client,
-      'racing',
-      Topics.raceLifecycle,
       sealed.raceId,
       payload('raceScheduled', {
         raceId: race.race_id,
@@ -412,25 +390,12 @@ async function onSealed(runtime: Runtime, sealed: PayloadOf<'scriptSealed'>): Pr
         laps: race.laps,
         estimatedDurationSec: race.estimated_duration_s,
         tickMs: race.tick_ms,
-        entrants: entrants.map((entrant) => ({
-          entrantId: entrantKey(entrant.entrant_id),
-          animalId: entrant.animal_id,
-          lane: entrant.lane,
-          temperament: entrant.temperament,
-          stats: entrant.stats_snapshot,
-          name: entrant.name,
-        })),
+        entrants,
         seedHash: sealed.seedHash,
         scriptHash: sealed.scriptHash,
       }),
     );
-    await enqueue(
-      client,
-      'racing',
-      Topics.raceLifecycle,
-      sealed.raceId,
-      payload('raceOpened', { raceId: sealed.raceId }),
-    );
+    await lifecycle(client, sealed.raceId, payload('raceOpened', { raceId: sealed.raceId }));
   });
 }
 
@@ -445,11 +410,6 @@ async function onScriptFailed(runtime: Runtime, failed: PayloadOf<'scriptFailed'
       await cancelRace(client, failed.raceId, `SCRIPT_FAILED: ${failed.reason}`);
       return;
     }
-    const entrants = await many(
-      client,
-      `SELECT e.*, a.name FROM racing.race_entrants e JOIN stable.animals a USING (animal_id) WHERE e.race_id = $1 ORDER BY e.entrant_id`,
-      [failed.raceId],
-    );
     await enqueue(
       client,
       'racing',
@@ -462,14 +422,7 @@ async function onScriptFailed(runtime: Runtime, failed: PayloadOf<'scriptFailed'
         venueVersion: race.venue_version,
         laps: race.laps,
         species: race.species,
-        entrants: entrants.map((entrant) => ({
-          entrantId: entrantKey(entrant.entrant_id),
-          animalId: entrant.animal_id,
-          lane: entrant.lane,
-          temperament: entrant.temperament,
-          stats: entrant.stats_snapshot,
-          name: entrant.name,
-        })),
+        entrants: await scriptEntrants(client, failed.raceId),
       }),
     );
   });
@@ -481,7 +434,7 @@ async function cancelRace(client: Client, raceId: string, reason: string): Promi
     [raceId, reason],
   );
   if (cancelled.rowCount === 0) return false;
-  await enqueue(client, 'racing', Topics.raceLifecycle, raceId, payload('raceCancelled', { raceId, reason }));
+  await lifecycle(client, raceId, payload('raceCancelled', { raceId, reason }));
   log.info('race cancelled', { raceId, reason });
   return true;
 }
@@ -499,58 +452,35 @@ export async function start(): Promise<void> {
     'fill horizon',
   );
   every(1000, () => lockAndExpire(runtime), runtime, 'lock races');
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'scheduler',
-      topics: [Topics.raceLifecycle, Topics.raceCommands],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: async (envelope) => {
-        const event = envelope.payload;
-        if (!payloadIn(event, ['scriptSealed', 'scriptFailed', 'raceSettled', 'scheduleRace', 'cancelRace'])) return;
-        switch (event.$case) {
-          case 'scriptSealed':
-            await onSealed(runtime, event.value);
-            break;
-          case 'scriptFailed':
-            await onScriptFailed(runtime, event.value);
-            break;
-          case 'raceSettled':
-            await runtime.pool.query(
-              `UPDATE racing.races SET status = 'SETTLED' WHERE race_id = $1 AND status = 'FINISHED'`,
-              [event.value.raceId],
-            );
-            break;
-          case 'scheduleRace': {
-            const command = event.value;
-            const { species, raceClass } = command;
-            if (!isSpecies(species) || !isRaceClass(raceClass)) {
-              log.warn('invalid schedule command', { raceId: command.raceId, species, raceClass });
-              break;
-            }
-            const programme = await loadProgramme(runtime.pool);
-            await withSchedulingLock(runtime, (client) =>
-              scheduleRace(
-                client,
-                {
-                  raceId: command.raceId,
-                  startAt: new Date(command.startAt),
-                  species,
-                  raceClass,
-                  ...(command.venueId ? { venueId: command.venueId } : {}),
-                  ...(command.fieldSize ? { fieldSize: command.fieldSize } : {}),
-                },
-                programme,
-              ),
-            );
-            break;
-          }
-          case 'cancelRace':
-            await tx(runtime.pool, (client) => cancelRace(client, event.value.raceId, event.value.reason || 'ADMIN'));
-            break;
-        }
-      },
-    }),
-  );
+  await runtime.consume('scheduler', [Topics.raceLifecycle, Topics.raceCommands], {
+    scriptSealed: (value) => onSealed(runtime, value),
+    scriptFailed: (value) => onScriptFailed(runtime, value),
+    raceSettled: ({ raceId }) =>
+      runtime.pool.query(`UPDATE racing.races SET status = 'SETTLED' WHERE race_id = $1 AND status = 'FINISHED'`, [
+        raceId,
+      ]),
+    scheduleRace: async (command) => {
+      const { species, raceClass } = command;
+      if (!isSpecies(species) || !isRaceClass(raceClass)) {
+        log.warn('invalid schedule command', { raceId: command.raceId, species, raceClass });
+        return;
+      }
+      const programme = await loadProgramme(runtime.pool);
+      await withSchedulingLock(runtime, (client) =>
+        scheduleRace(
+          client,
+          {
+            raceId: command.raceId,
+            startAt: new Date(command.startAt),
+            species,
+            raceClass,
+            ...(command.venueId ? { venueId: command.venueId } : {}),
+            ...(command.fieldSize ? { fieldSize: command.fieldSize } : {}),
+          },
+          programme,
+        ),
+      );
+    },
+    cancelRace: ({ raceId, reason }) => tx(runtime.pool, (client) => cancelRace(client, raceId, reason || 'ADMIN')),
+  });
 }

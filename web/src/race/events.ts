@@ -32,12 +32,3 @@ export function eventText(event: TickEvent, name: (id: string | undefined) => st
       return { text: event.type.replace(/_/g, ' ').toLowerCase(), tone: 'info' };
   }
 }
-
-export const INCIDENT_TYPES = new Set([
-  'STUMBLE',
-  'FALSE_START',
-  'REFUSED_TO_RUN',
-  'PULLED_UP',
-  'PHOTO_FINISH',
-  'DISQUALIFIED',
-]);

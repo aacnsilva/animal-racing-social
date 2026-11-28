@@ -1,23 +1,21 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ars_infra::Res;
 use ars_infra::convert::{WireEntrant, entrants_from_wire};
-use ars_infra::http::{bad_request, classify, internal};
+use ars_infra::http::{Reply, bad_request, classify, internal};
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
+use axum::extract::rejection::JsonRejection;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use race_engine_core::{
-    EntrantInput, LoadedParams, PreparedRace, ProbabilityTable, Venue, estimate_probabilities,
-};
+use race_engine_core::{EntrantInput, PreparedRace, ProbabilityTable, estimate_probabilities};
 use serde::Deserialize;
 use tracing::Instrument;
 use tracing::field::Empty;
 
-use crate::pricing::{MarketKind, floor_probability, price, round_probability};
-use crate::state::Shared;
+use crate::Shared;
+use crate::pricing::{MarketKind, quote};
 
 pub fn router(app: Shared) -> Router {
     Router::new()
@@ -54,13 +52,6 @@ struct PriceRequest {
     markets: Vec<MarketRequest>,
 }
 
-fn market_kinds(markets: &[MarketRequest]) -> Result<Vec<MarketKind>, String> {
-    markets
-        .iter()
-        .map(|market| MarketKind::from_json(&market.kind, &market.params))
-        .collect()
-}
-
 fn priced_markets(
     markets: &[MarketRequest],
     kinds: &[MarketKind],
@@ -76,11 +67,11 @@ fn priced_markets(
                 .iter()
                 .filter_map(|entrant| {
                     let index = table.index_of(&entrant.entrant_id)?;
-                    let probability = floor_probability(kind.probability(table, index), table.runs);
+                    let (price, probability) = quote(*kind, table, index, margin);
                     Some(serde_json::json!({
                         "entrantId": entrant.entrant_id,
-                        "probability": round_probability(probability),
-                        "price": price(probability, margin),
+                        "probability": probability,
+                        "price": price,
                     }))
                 })
                 .collect();
@@ -94,60 +85,47 @@ fn priced_markets(
         .collect()
 }
 
-async fn load_venue_and_params(
-    app: &Shared,
-    request: &PriceRequest,
-) -> Res<(Venue, Arc<LoadedParams>)> {
-    let conn = app.db.acquire().await?;
-    let version = match &request.engine_version {
-        Some(version) if !version.is_empty() => version.clone(),
-        _ => app.catalog.active_engine_version(&conn).await?,
-    };
-    let venue = app
-        .catalog
-        .venue(&conn, &request.venue_id, request.venue_version)
-        .await?;
-    let params = app.catalog.params(&conn, &version).await?;
-    Ok((venue, params))
-}
-
 async fn price_handler(
     State(app): State<Shared>,
-    body: Result<Json<PriceRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    let Json(request) = match body {
-        Ok(body) => body,
-        Err(err) => return bad_request(err.body_text()),
-    };
-    let entrants = match entrants_from_wire(&request.entrants) {
-        Ok(entrants) => entrants,
-        Err(err) => return bad_request(err),
-    };
-    let kinds = match market_kinds(&request.markets) {
-        Ok(kinds) => kinds,
-        Err(err) => return bad_request(err),
-    };
-    let loaded = load_venue_and_params(&app, &request).await;
-    let (venue, params) = match loaded {
-        Ok(loaded) => loaded,
-        Err(err) => return classify(err),
-    };
+    body: Result<Json<PriceRequest>, JsonRejection>,
+) -> Reply {
+    let Json(request) = body.map_err(|err| bad_request(err.body_text()))?;
+    let entrants = entrants_from_wire(&request.entrants).map_err(bad_request)?;
+    let kinds = request
+        .markets
+        .iter()
+        .map(|market| MarketKind::from_json(&market.kind, &market.params))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(bad_request)?;
+    let conn = app.db.acquire().await.map_err(classify)?;
+    let (_, venue, params) = app
+        .catalog
+        .load(
+            &conn,
+            request.engine_version.as_deref(),
+            &request.venue_id,
+            request.venue_version,
+        )
+        .await
+        .map_err(classify)?;
+    drop(conn);
     let race_class = venue.class.clone();
     let server = tracing::Span::current();
     server.record("ars.flow", "race-scheduling");
     server.record("race_class", race_class.as_str());
-    let race = match PreparedRace::new(&params, &venue, &request.species, request.laps, &entrants) {
-        Ok(race) => Arc::new(race),
-        Err(err) => return bad_request(err.to_string()),
-    };
+    let race = PreparedRace::new(&params, &venue, &request.species, request.laps, &entrants)
+        .map_err(bad_request)?;
+    let race = Arc::new(race);
     let runs = request
         .runs
         .unwrap_or(app.settings.runs_prerace)
         .clamp(1, 100_000);
     let threads = app.settings.threads;
-    let Ok(permit) = app.compute.acquire().await else {
-        return internal("compute pool closed");
-    };
+    let permit = app
+        .compute
+        .acquire()
+        .await
+        .map_err(|_| internal("compute pool closed"))?;
     let span = tracing::info_span!(
         "odds.monte_carlo",
         "phase" = "pre",
@@ -164,19 +142,14 @@ async fn price_handler(
     .await;
     drop(permit);
     let elapsed = started.elapsed();
-    let table = match computed {
-        Ok(Ok(table)) => table,
-        Ok(Err(err)) => {
+    let table = computed
+        .map_err(internal)
+        .and_then(|computed| computed.map_err(bad_request))
+        .inspect_err(|_| {
             span.record("otel.status_code", "error");
-            return bad_request(err.to_string());
-        }
-        Err(err) => {
-            span.record("otel.status_code", "error");
-            return internal(err.to_string());
-        }
-    };
+        })?;
     drop(span);
-    crate::metrics::monte_carlo("pre", &race_class, elapsed);
+    crate::record_monte_carlo("pre", &race_class, elapsed);
     tracing::info!(
         venueId = %request.venue_id,
         species = %request.species,
@@ -200,5 +173,5 @@ async fn price_handler(
         &table,
         app.settings.margin,
     );
-    Json(serde_json::json!({ "runs": table.runs, "markets": markets })).into_response()
+    Ok(Json(serde_json::json!({ "runs": table.runs, "markets": markets })).into_response())
 }

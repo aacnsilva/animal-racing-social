@@ -56,9 +56,7 @@ impl PreparedRace {
     ) -> Result<PreparedRace, EngineError> {
         let engine = &params.params;
         if laps == 0 || laps > 100 {
-            return Err(EngineError::InvalidInputs(format!(
-                "laps {laps} out of range"
-            )));
+            bail!(InvalidInputs, "laps {laps} out of range");
         }
         let species_params = engine
             .species
@@ -134,26 +132,6 @@ impl PreparedRace {
         })
     }
 
-    pub fn entrant_count(&self) -> usize {
-        self.entrants.len()
-    }
-
-    pub fn laps(&self) -> u32 {
-        self.track.laps
-    }
-
-    pub fn length(&self) -> f64 {
-        self.track.length
-    }
-
-    pub fn lap_length(&self) -> f64 {
-        self.track.lap_length
-    }
-
-    pub fn tick_ms(&self) -> u32 {
-        self.tick_ms
-    }
-
     pub fn entrant_ids(&self) -> Vec<String> {
         self.entrants
             .iter()
@@ -165,20 +143,8 @@ impl PreparedRace {
         self.entrants.iter().position(|entrant| entrant.id == id)
     }
 
-    pub fn venue(&self) -> &Venue {
-        &self.venue
-    }
-
-    pub fn species(&self) -> &str {
-        &self.species
-    }
-
     pub(crate) fn hidden_model(&self) -> &HiddenModel {
         self.hidden_model.get_or_init(|| HiddenModel::build(self))
-    }
-
-    pub fn false_start_delay_ticks(&self) -> u32 {
-        self.incidents.false_start_delay_ticks
     }
 }
 
@@ -288,11 +254,7 @@ impl<'a> Sim<'a> {
         }
     }
 
-    pub fn draw_hidden<S: Streams>(&mut self, index: usize, streams: &mut S) {
-        self.draw_hidden_given(index, streams, &PRIOR);
-    }
-
-    pub fn draw_hidden_given<S: Streams>(
+    pub fn draw_hidden<S: Streams>(
         &mut self,
         index: usize,
         streams: &mut S,
@@ -348,20 +310,18 @@ impl<'a> Sim<'a> {
     pub fn start<S: Streams>(&mut self, streams: &mut S) {
         let count = self.runners.len();
         for index in 0..count {
-            self.draw_hidden(index, streams);
+            self.draw_hidden(index, streams, &PRIOR);
         }
         let incidents = self.race.incidents;
         for index in 0..count {
             if streams.incident().uniform() < incidents.refused_per_entrant {
                 self.runners[index].phase = Phase::NonRunner;
-                self.push_event(TickEvent::single(
+                let data = serde_json::json!({});
+                self.entrant_incident(
                     EventKind::RefusedToRun,
-                    &self.race.entrants[index].id,
-                ));
-                self.push_incident(
                     IncidentKind::RefusedToRun,
-                    Some(index),
-                    serde_json::json!({}),
+                    index,
+                    data,
                 );
             }
         }
@@ -372,17 +332,10 @@ impl<'a> Sim<'a> {
             if !candidates.is_empty() {
                 let pick = candidates[streams.incident().below(candidates.len() as u32) as usize];
                 self.runners[pick].wait_ticks = incidents.false_start_delay_ticks;
-                self.push_event(TickEvent::single(
-                    EventKind::FalseStart,
-                    &self.race.entrants[pick].id,
-                ));
                 let delay_ms =
                     u64::from(incidents.false_start_delay_ticks) * u64::from(self.race.tick_ms);
-                self.push_incident(
-                    IncidentKind::FalseStart,
-                    Some(pick),
-                    serde_json::json!({ "delayMs": delay_ms }),
-                );
+                let data = serde_json::json!({ "delayMs": delay_ms });
+                self.entrant_incident(EventKind::FalseStart, IncidentKind::FalseStart, pick, data);
             }
         }
         for index in 0..count {
@@ -430,15 +383,32 @@ impl<'a> Sim<'a> {
         }
     }
 
-    pub fn running_count(&self) -> usize {
-        self.runners
-            .iter()
-            .filter(|runner| runner.phase == Phase::Running)
-            .count()
+    fn entrant_incident(
+        &mut self,
+        event: EventKind,
+        kind: IncidentKind,
+        index: usize,
+        data: serde_json::Value,
+    ) {
+        let race = self.race;
+        self.push_event(TickEvent::single(event, &race.entrants[index].id));
+        self.push_incident(kind, Some(index), data);
+    }
+
+    fn photo_finish(&mut self, first: usize, second: usize, key: &str, value: u32) {
+        let race = self.race;
+        let (a, b) = (&race.entrants[first].id, &race.entrants[second].id);
+        self.push_event(TickEvent::pair(EventKind::PhotoFinish, a, b));
+        let mut data = serde_json::json!({ "a": a, "b": b });
+        data[key] = value.into();
+        self.push_incident(IncidentKind::PhotoFinish, Some(first), data);
     }
 
     pub fn is_done(&self) -> bool {
-        self.running_count() == 0
+        !self
+            .runners
+            .iter()
+            .any(|runner| runner.phase == Phase::Running)
     }
 
     #[expect(
@@ -456,26 +426,20 @@ impl<'a> Sim<'a> {
         runner.laps_done = (libm::floor(runner.dist / track.lap_length) as u32).min(track.laps);
     }
 
+    fn moves_ahead(&self, current: usize, before: usize) -> bool {
+        match self.snapshot_dist[current].partial_cmp(&self.snapshot_dist[before]) {
+            Some(std::cmp::Ordering::Greater) => true,
+            Some(std::cmp::Ordering::Equal) => current < before,
+            _ => false,
+        }
+    }
+
     fn sort_order(&mut self) {
-        let count = self.order.len();
-        for position in 1..count {
+        for position in 1..self.order.len() {
             let mut cursor = position;
-            while cursor > 0 {
-                let before = self.order[cursor - 1];
-                let current = self.order[cursor];
-                let before_dist = self.snapshot_dist[before];
-                let current_dist = self.snapshot_dist[current];
-                let moves_ahead = match current_dist.partial_cmp(&before_dist) {
-                    Some(std::cmp::Ordering::Greater) => true,
-                    Some(std::cmp::Ordering::Equal) => current < before,
-                    _ => false,
-                };
-                if moves_ahead {
-                    self.order.swap(cursor - 1, cursor);
-                    cursor -= 1;
-                } else {
-                    break;
-                }
+            while cursor > 0 && self.moves_ahead(self.order[cursor], self.order[cursor - 1]) {
+                self.order.swap(cursor - 1, cursor);
+                cursor -= 1;
             }
         }
         let mut ahead = 0;
@@ -620,8 +584,13 @@ impl<'a> Sim<'a> {
     }
 
     #[inline]
-    fn is_obstacle(&self, other: usize) -> bool {
-        matches!(self.runners[other].phase, Phase::Running | Phase::PulledUp)
+    fn obstacles(&self, index: usize) -> impl Iterator<Item = (usize, &Runner)> {
+        self.runners
+            .iter()
+            .enumerate()
+            .filter(move |(other, runner)| {
+                *other != index && matches!(runner.phase, Phase::Running | Phase::PulledUp)
+            })
     }
 
     #[inline]
@@ -632,12 +601,8 @@ impl<'a> Sim<'a> {
     fn room_ahead(&self, index: usize, lanes: [f64; 2], dist: f64) -> Option<(f64, f64)> {
         let gap = self.race.physics.body_gap;
         let mut room: Option<(f64, f64)> = None;
-        for (other, runner) in self.runners.iter().enumerate() {
-            if other == index
-                || !self.is_obstacle(other)
-                || runner.dist < dist
-                || !lanes.iter().any(|lane| self.overlaps(runner.lane, *lane))
-            {
+        for (_, runner) in self.obstacles(index) {
+            if runner.dist < dist || !lanes.iter().any(|lane| self.overlaps(runner.lane, *lane)) {
                 continue;
             }
             let limit = runner.dist - gap;
@@ -650,21 +615,16 @@ impl<'a> Sim<'a> {
 
     fn lateral_clear(&self, index: usize, lane: f64, dist: f64) -> bool {
         let gap = self.race.physics.body_gap;
-        self.runners.iter().enumerate().all(|(other, runner)| {
-            other == index
-                || !self.is_obstacle(other)
-                || (runner.dist - dist).abs() >= gap
-                || !self.overlaps(runner.lane, lane)
+        self.obstacles(index).all(|(_, runner)| {
+            (runner.dist - dist).abs() >= gap || !self.overlaps(runner.lane, lane)
         })
     }
 
     fn lane_free(&self, index: usize, candidate: f64, dist: f64) -> bool {
         let physics = &self.race.physics;
-        self.runners.iter().enumerate().all(|(other, runner)| {
+        self.obstacles(index).all(|(_, runner)| {
             let gap = runner.dist - dist;
-            other == index
-                || !self.is_obstacle(other)
-                || gap >= physics.free_lane_ahead
+            gap >= physics.free_lane_ahead
                 || gap <= -physics.free_lane_behind
                 || !(self.overlaps(runner.lane, candidate)
                     || self.overlaps(runner.lane_target, candidate))
@@ -673,11 +633,9 @@ impl<'a> Sim<'a> {
 
     fn blocker(&self, index: usize, lane: f64, dist: f64) -> Option<(usize, f64)> {
         let mut nearest: Option<(usize, f64)> = None;
-        for (other, runner) in self.runners.iter().enumerate() {
+        for (other, runner) in self.obstacles(index) {
             let gap = runner.dist - dist;
-            if other == index
-                || !self.is_obstacle(other)
-                || gap < 0.0
+            if gap < 0.0
                 || gap >= self.race.physics.blocking_gap
                 || !self.overlaps(runner.lane, lane)
             {
@@ -691,11 +649,9 @@ impl<'a> Sim<'a> {
     }
 
     fn slower_ahead(&self, index: usize, lane: f64, dist: f64, target: f64) -> bool {
-        self.runners.iter().enumerate().any(|(other, runner)| {
+        self.obstacles(index).any(|(_, runner)| {
             let gap = runner.dist - dist;
-            other != index
-                && self.is_obstacle(other)
-                && gap > 0.0
+            gap > 0.0
                 && gap < self.race.physics.blocking_gap
                 && runner.speed < target
                 && (self.overlaps(runner.lane, lane) || self.overlaps(runner.lane_target, lane))
@@ -783,12 +739,8 @@ impl<'a> Sim<'a> {
         if self.runners[index].dist >= self.runners[index].pull_up_at {
             self.runners[index].phase = Phase::PulledUp;
             let dist = round2(self.runners[index].dist);
-            self.push_event(TickEvent::single(EventKind::PulledUp, &entrant.id));
-            self.push_incident(
-                IncidentKind::PulledUp,
-                Some(index),
-                serde_json::json!({ "dist": dist }),
-            );
+            let data = serde_json::json!({ "dist": dist });
+            self.entrant_incident(EventKind::PulledUp, IncidentKind::PulledUp, index, data);
             self.coast_to_stop(index);
             return;
         }
@@ -894,12 +846,8 @@ impl<'a> Sim<'a> {
             runner.stumble_budget = budget;
             runner.stumble_ticks = ticks;
             runner.speed *= incidents.stumble_speed_drop;
-            self.push_event(TickEvent::single(EventKind::Stumble, &entrant.id));
-            self.push_incident(
-                IncidentKind::Stumble,
-                Some(index),
-                serde_json::json!({ "ticks": ticks }),
-            );
+            let data = serde_json::json!({ "ticks": ticks });
+            self.entrant_incident(EventKind::Stumble, IncidentKind::Stumble, index, data);
         }
     }
 
@@ -951,26 +899,18 @@ impl<'a> Sim<'a> {
                 let winner = if tied.len() > 1 {
                     let pick = tied[streams.incident().below(tied.len() as u32) as usize];
                     for other in tied.iter().copied().filter(|other| *other != pick) {
-                        let a = self.race.entrants[pick].id.clone();
-                        let b = self.race.entrants[other].id.clone();
-                        self.push_event(TickEvent::pair(EventKind::PhotoFinish, &a, &b));
-                        self.push_incident(
-                            IncidentKind::PhotoFinish,
-                            Some(pick),
-                            serde_json::json!({ "a": a, "b": b, "lap": lap }),
-                        );
+                        self.photo_finish(pick, other, "lap", lap);
                     }
                     pick
                 } else {
                     crossings[start].2
                 };
                 self.lap_leaders[(lap - 1) as usize] = Some((winner, self.tick));
-                if self.record {
-                    let mut event =
-                        TickEvent::single(EventKind::Lap, &self.race.entrants[winner].id);
-                    event.lap = Some(lap);
-                    self.events.push(event);
-                }
+                let event = TickEvent::single(EventKind::Lap, &self.race.entrants[winner].id);
+                self.push_event(TickEvent {
+                    lap: Some(lap),
+                    ..event
+                });
             }
             start = end;
         }
@@ -1005,14 +945,12 @@ impl<'a> Sim<'a> {
                     position -= 1;
                 }
                 for pair in start..end - 1 {
-                    let a = self.race.entrants[crossings[pair].1].id.clone();
-                    let b = self.race.entrants[crossings[pair + 1].1].id.clone();
                     let position = self.finished + (pair - start) as u32 + 1;
-                    self.push_event(TickEvent::pair(EventKind::PhotoFinish, &a, &b));
-                    self.push_incident(
-                        IncidentKind::PhotoFinish,
-                        Some(crossings[pair].1),
-                        serde_json::json!({ "a": a, "b": b, "position": position }),
+                    self.photo_finish(
+                        crossings[pair].1,
+                        crossings[pair + 1].1,
+                        "position",
+                        position,
                     );
                 }
             }
@@ -1020,12 +958,12 @@ impl<'a> Sim<'a> {
                 self.finished += 1;
                 let rank = self.finished;
                 self.runners[crossing.1].finish_rank = rank;
-                if self.record {
-                    let mut event =
-                        TickEvent::single(EventKind::Finish, &self.race.entrants[crossing.1].id);
-                    event.pos = Some(rank);
-                    self.events.push(event);
-                }
+                let event =
+                    TickEvent::single(EventKind::Finish, &self.race.entrants[crossing.1].id);
+                self.push_event(TickEvent {
+                    pos: Some(rank),
+                    ..event
+                });
             }
             start = end;
         }
@@ -1054,29 +992,21 @@ impl<'a> Sim<'a> {
         }
     }
 
-    pub fn as_run_order(&self) -> Vec<usize> {
-        let mut finishers: Vec<usize> = (0..self.runners.len())
+    fn finishers_then_retired<K: Ord>(&self, key: impl Fn(&Runner) -> K) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.runners.len())
             .filter(|index| self.runners[*index].phase == Phase::Finished)
             .collect();
-        finishers.sort_by_key(|index| self.runners[*index].finish_rank);
-        let mut order = finishers;
+        order.sort_by_key(|index| key(&self.runners[*index]));
         order.extend(self.retired_order());
         order
     }
 
+    pub fn as_run_order(&self) -> Vec<usize> {
+        self.finishers_then_retired(|runner| runner.finish_rank)
+    }
+
     pub fn official_order(&self) -> Vec<usize> {
-        let mut finishers: Vec<usize> = (0..self.runners.len())
-            .filter(|index| self.runners[*index].phase == Phase::Finished)
-            .collect();
-        finishers.sort_by_key(|index| {
-            (
-                self.runners[*index].disqualified,
-                self.runners[*index].finish_rank,
-            )
-        });
-        let mut order = finishers;
-        order.extend(self.retired_order());
-        order
+        self.finishers_then_retired(|runner| (runner.disqualified, runner.finish_rank))
     }
 
     fn retired_order(&self) -> Vec<usize> {
@@ -1168,12 +1098,14 @@ impl<'a> Sim<'a> {
     )]
     pub fn leader_lap(&self) -> u32 {
         let track = &self.race.track;
-        let leader = self
-            .runners
+        let lap = libm::floor(self.leader_dist() / track.lap_length) as u32 + 1;
+        lap.min(track.laps)
+    }
+
+    pub fn leader_dist(&self) -> f64 {
+        self.runners
             .iter()
             .map(|runner| runner.dist)
-            .fold(0.0, f64::max);
-        let lap = libm::floor(leader / track.lap_length) as u32 + 1;
-        lap.min(track.laps)
+            .fold(0.0, f64::max)
     }
 }

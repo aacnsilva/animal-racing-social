@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ProviderIcon } from '../components/ui';
-import { login, useSession } from '../lib/api';
+import { Panel, SignInButtons } from '../components/ui';
+import { useSession } from '../lib/api';
 import { toast } from '../lib/app';
-import { useStore } from '../lib/hooks';
+import { readLocal, useStore, writeLocal } from '../lib/hooks';
 import { navigate } from '../lib/router';
 import type { Species } from '../lib/types';
 import { AnimalPreview } from './AnimalPreview';
@@ -27,22 +27,7 @@ const BEST_KEY = 'ars.play.best';
 type Prefs = { species: Species; trackId: TrackId; laps: number; bots: number; difficulty: Difficulty };
 const DEFAULT_PREFS: Prefs = { species: 'HORSE', trackId: 'meadow', laps: 3, bots: 7, difficulty: 'MEDIUM' };
 
-function readJson(key: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? '{}');
-    return typeof parsed === 'object' && parsed !== null ? { ...parsed } : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeJson(key: string, value: unknown): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    return;
-  }
-}
+const readJson = (key: string) => readLocal<Record<string, unknown> | null>(key, null) ?? {};
 
 function loadPrefs(): Prefs {
   const raw = readJson(PREFS_KEY);
@@ -246,12 +231,7 @@ function SignInPrompt({ redirect, text }: { redirect: string; text: string }) {
     <div className="gp-signin" data-testid="gp-signin">
       <p className="muted">{text}</p>
       <div className="row wrap">
-        <button className="btn provider-btn" onClick={() => login('google', redirect)}>
-          <ProviderIcon provider="google" /> Google
-        </button>
-        <button className="btn provider-btn" onClick={() => login('github', redirect)}>
-          <ProviderIcon provider="github" /> GitHub
-        </button>
+        <SignInButtons redirect={redirect} />
       </div>
     </div>
   );
@@ -312,10 +292,7 @@ function Lobby({
           A race is in progress. You are in for the next one.
         </div>
       )}
-      <div className="card">
-        <div className="card-head">
-          <h3>Racers · {room.players.length}/10</h3>
-        </div>
+      <Panel h3 title={`Racers · ${room.players.length}/10`}>
         <div className="gp-slots">
           {Array.from({ length: 10 }, (_, slot) => {
             const player = room.players.find((entry) => entry.slot === slot);
@@ -343,22 +320,15 @@ function Lobby({
             );
           })}
         </div>
-      </div>
-      <div className="card">
-        <div className="card-head">
-          <h3>Your animal</h3>
-        </div>
+      </Panel>
+      <Panel h3 title="Your animal">
         <AnimalPicker
           compact
           value={me?.species ?? 'HORSE'}
           onChange={(species) => client.send({ t: 'pick', species })}
         />
-      </div>
-      <div className="card">
-        <div className="card-head">
-          <h3>Race setup</h3>
-          {!isHost && <span className="muted">{host?.name ?? 'The host'} decides</span>}
-        </div>
+      </Panel>
+      <Panel h3 title="Race setup" aside={!isHost && <span className="muted">{host?.name ?? 'The host'} decides</span>}>
         <TrackPicker
           value={room.config.trackId}
           disabled={!isHost || busy}
@@ -370,7 +340,7 @@ function Lobby({
           disabled={!isHost || busy}
           onChange={(patch) => client.send({ t: 'config', ...patch })}
         />
-      </div>
+      </Panel>
       <div className="gp-cta">
         {isHost ? (
           <button
@@ -408,7 +378,7 @@ export function PlayPage({ code }: { code?: string }) {
   const update = (patch: Partial<Prefs>) => {
     setPrefs((current) => {
       const next = { ...current, ...patch };
-      writeJson(PREFS_KEY, next);
+      writeLocal(PREFS_KEY, next);
       return next;
     });
   };
@@ -503,7 +473,7 @@ export function PlayPage({ code }: { code?: string }) {
     setBest((current) => {
       if (current[key] !== undefined && current[key] <= outcome.timeMs) return current;
       const next = { ...current, [key]: outcome.timeMs };
-      writeJson(BEST_KEY, next);
+      writeLocal(BEST_KEY, next);
       return next;
     });
   };
@@ -569,12 +539,9 @@ export function PlayPage({ code }: { code?: string }) {
       </section>
 
       {wantedCode && !authed && session.status !== 'loading' && (
-        <div className="card">
-          <div className="card-head">
-            <h3>Join room {wantedCode}</h3>
-          </div>
+        <Panel h3 title={`Join room ${wantedCode}`}>
           <SignInPrompt redirect={`/play/room/${wantedCode}`} text="Sign in to join your friends on the grid." />
-        </div>
+        </Panel>
       )}
       {net.error && (
         <div className="notice error" role="alert" data-testid="gp-error">
@@ -591,20 +558,14 @@ export function PlayPage({ code }: { code?: string }) {
         </div>
       )}
 
-      <section className="card">
-        <div className="card-head">
-          <h3>1 · Pick your animal</h3>
-        </div>
+      <Panel h3 title="1 · Pick your animal">
         <AnimalPicker value={prefs.species} onChange={(species) => update({ species })} />
-      </section>
+      </Panel>
 
-      <section className="card">
-        <div className="card-head">
-          <h3>2 · Pick a track</h3>
-        </div>
+      <Panel h3 title="2 · Pick a track">
         <TrackPicker value={prefs.trackId} onChange={(trackId) => update({ trackId })} best={bestForLaps} />
         <RaceOptions config={soloConfig} maxBots={9} onChange={(patch) => update(patch)} />
-      </section>
+      </Panel>
 
       <section className="gp-modes">
         <div className="card gp-mode">
@@ -657,10 +618,7 @@ export function PlayPage({ code }: { code?: string }) {
         </div>
       </section>
 
-      <section className="card gp-help">
-        <div className="card-head">
-          <h3>How to race</h3>
-        </div>
+      <Panel h3 className="gp-help" title="How to race">
         <ul>
           <li>
             <b>Steer</b> by dragging the stick left or right on touch, or with the arrow keys / A and D. On touch your
@@ -677,7 +635,7 @@ export function PlayPage({ code }: { code?: string }) {
           </li>
           <li>Stay off the rough. Animals out of their element race in a bubble, obviously.</li>
         </ul>
-      </section>
+      </Panel>
     </div>
   );
 }

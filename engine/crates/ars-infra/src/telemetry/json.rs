@@ -1,4 +1,4 @@
-use std::fmt::{Debug, Write as _};
+use std::fmt::Debug;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -41,49 +41,26 @@ impl JsonLayer {
     }
 
     fn render(&self, level: Level, fields: Fields, ids: Option<(String, String)>) -> String {
-        let mut line = String::with_capacity(160);
-        line.push_str("{\"t\":");
-        push_string(&mut line, &crate::time::now_rfc3339());
-        line.push_str(",\"level\":");
-        push_string(&mut line, level_name(level));
-        line.push_str(",\"service\":");
-        push_string(&mut line, &self.service);
-        line.push_str(",\"msg\":");
-        push_string(&mut line, fields.message.as_deref().unwrap_or_default());
+        let mut pairs: Vec<(&str, Value)> = vec![
+            ("t", crate::time::now_rfc3339().into()),
+            ("level", level.as_str().to_lowercase().into()),
+            ("service", self.service.as_str().into()),
+            ("msg", fields.message.unwrap_or_default().into()),
+        ];
         if let Some((trace_id, span_id)) = ids {
-            line.push_str(",\"trace_id\":");
-            push_string(&mut line, &trace_id);
-            line.push_str(",\"span_id\":");
-            push_string(&mut line, &span_id);
+            pairs.extend([("trace_id", trace_id.into()), ("span_id", span_id.into())]);
         }
-        for (key, value) in fields.extra {
-            if RESERVED.contains(&key) {
-                continue;
-            }
-            line.push(',');
-            push_string(&mut line, key);
-            line.push(':');
-            let _ = write!(line, "{value}");
-        }
-        line.push_str("}\n");
-        line
-    }
-}
-
-fn level_name(level: Level) -> &'static str {
-    match level {
-        Level::ERROR => "error",
-        Level::WARN => "warn",
-        Level::INFO => "info",
-        Level::DEBUG => "debug",
-        Level::TRACE => "trace",
-    }
-}
-
-fn push_string(line: &mut String, text: &str) {
-    match serde_json::to_string(text) {
-        Ok(encoded) => line.push_str(&encoded),
-        Err(_) => line.push_str("\"\""),
+        pairs.extend(
+            fields
+                .extra
+                .into_iter()
+                .filter(|(key, _)| !RESERVED.contains(key)),
+        );
+        let body: Vec<String> = pairs
+            .iter()
+            .map(|(key, value)| format!("{}:{value}", Value::from(*key)))
+            .collect();
+        format!("{{{}}}\n", body.join(","))
     }
 }
 

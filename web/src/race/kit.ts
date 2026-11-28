@@ -30,6 +30,58 @@ export type LoftOptions = {
   weights?: Weights;
 };
 
+export type PaintFn = (out: THREE.Color, p: THREE.Vector3, n: THREE.Vector3) => void;
+export type Tint = THREE.ColorRepresentation | PaintFn;
+export function paint(geometry: THREE.BufferGeometry, tint: Tint): THREE.BufferGeometry {
+  const position = geometry.getAttribute('position');
+  const normal = geometry.getAttribute('normal');
+  const colors = new Float32Array(position.count * 3);
+  const color = new THREE.Color();
+  const p = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  const base = typeof tint === 'function' ? null : new THREE.Color(tint);
+  for (let i = 0; i < position.count; i += 1) {
+    if (base) color.copy(base);
+    else if (typeof tint === 'function') {
+      color.set('#ffffff');
+      p.fromBufferAttribute(position, i);
+      n.fromBufferAttribute(normal, i);
+      tint(color, p, n);
+    }
+    colors[i * 3] = color.r;
+    colors[i * 3 + 1] = color.g;
+    colors[i * 3 + 2] = color.b;
+  }
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  return geometry;
+}
+
+const SIZES: Record<string, number> = { position: 3, normal: 3, color: 3, uv: 2, detail: 1, skinWeight: 4 };
+
+export function bufferGeometry(
+  attributes: Record<string, ArrayLike<number> | THREE.BufferAttribute>,
+  index?: number[],
+): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry();
+  for (const [name, values] of Object.entries(attributes)) {
+    geometry.setAttribute(
+      name,
+      values instanceof THREE.BufferAttribute ? values : new THREE.Float32BufferAttribute(values, SIZES[name]),
+    );
+  }
+  if (index) geometry.setIndex(index);
+  return geometry;
+}
+
+export function stripIndices(start: number, rows: number, flip = false): number[] {
+  const index: number[] = [];
+  for (let q = start; q < start + (rows - 1) * 2; q += 2) {
+    if (flip) index.push(q, q + 2, q + 1, q + 1, q + 2, q + 3);
+    else index.push(q, q + 1, q + 2, q + 1, q + 3, q + 2);
+  }
+  return index;
+}
+
 const cr = (a: number, b: number, c: number, d: number, t: number) =>
   0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t * t * t);
 
@@ -197,14 +249,17 @@ export function loft(rings: Ring[], options: LoftOptions = {}): THREE.BufferGeom
     }
   }
 
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setAttribute('detail', new THREE.Float32BufferAttribute(details, 1));
-  geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndex, 4));
-  geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeight, 4));
-  geometry.setIndex(index);
+  const geometry = bufferGeometry(
+    {
+      position: positions,
+      color: colors,
+      uv: uvs,
+      detail: details,
+      skinIndex: new THREE.Uint16BufferAttribute(skinIndex, 4),
+      skinWeight,
+    },
+    index,
+  );
   geometry.computeVertexNormals();
   if (closed) {
     const normal = geometry.getAttribute('normal');
@@ -309,7 +364,7 @@ export class Skeleton {
   }
 }
 
-function hash2(x: number, y: number, seed: number): number {
+export function hash2(x: number, y: number, seed: number): number {
   let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(seed, 1274126177);
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
@@ -351,31 +406,52 @@ export function tileFbm(size: number, cells: number, octaves: number, seed: numb
   return out;
 }
 
-export type Texel = (x: number, y: number, i: number) => [number, number, number];
+export function memo<K, V>(build: (key: K) => V): (key: K) => V {
+  const cache = new Map<K, V>();
+  return (key) => {
+    const value = cache.get(key) ?? build(key);
+    cache.set(key, value);
+    return value;
+  };
+}
 
-export function pixelTexture(size: number, texel: Texel, srgb = true): THREE.CanvasTexture {
+export const lazy = <V>(build: () => V): (() => V) => memo<void, V>(build);
+
+export function canvasTexture(
+  width: number,
+  height: number,
+  draw: (ctx: CanvasRenderingContext2D) => void,
+  anisotropy = 8,
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const image = ctx.createImageData(size, size);
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      const i = y * size + x;
-      const [r, g, b] = texel(x, y, i);
-      image.data[i * 4] = Math.max(0, Math.min(255, r * 255));
-      image.data[i * 4 + 1] = Math.max(0, Math.min(255, g * 255));
-      image.data[i * 4 + 2] = Math.max(0, Math.min(255, b * 255));
-      image.data[i * 4 + 3] = 255;
-    }
-  }
-  ctx.putImageData(image, 0, 0);
+  canvas.width = width;
+  canvas.height = height;
+  draw(canvas.getContext('2d')!);
   const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = anisotropy;
+  return texture;
+}
+
+export function repeating<T extends THREE.Texture>(texture: T): T {
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  texture.anisotropy = 8;
   return texture;
+}
+
+type Texel = (x: number, y: number, i: number) => [number, number, number];
+
+export function pixelTexture(size: number, texel: Texel, srgb = true): THREE.CanvasTexture {
+  const texture = canvasTexture(size, size, (ctx) => {
+    const image = ctx.createImageData(size, size);
+    for (let i = 0; i < size * size; i += 1) {
+      const [r, g, b] = texel(i % size, Math.floor(i / size), i);
+      image.data.set([r * 255, g * 255, b * 255, 255], i * 4);
+    }
+    ctx.putImageData(image, 0, 0);
+  });
+  if (!srgb) texture.colorSpace = THREE.NoColorSpace;
+  return repeating(texture);
 }
 
 export function normalTexture(height: Float32Array, size: number, strength: number): THREE.CanvasTexture {
@@ -395,47 +471,95 @@ export function normalTexture(height: Float32Array, size: number, strength: numb
   );
 }
 
-export type DetailOptions = {
+const inject = (source: string, chunks: Record<string, string>) =>
+  Object.entries(chunks).reduce(
+    (out, [name, code]) => out.replace(`#include <${name}>`, `#include <${name}>\n${code}`),
+    source,
+  );
+
+export function extendShader(
+  material: THREE.Material,
+  key: string,
+  uniforms: Record<string, THREE.IUniform>,
+  vertex: Record<string, string>,
+  fragment: Record<string, string> = {},
+): void {
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+    shader.vertexShader = inject(shader.vertexShader, vertex);
+    shader.fragmentShader = inject(shader.fragmentShader, fragment);
+  };
+  material.customProgramCacheKey = () => key;
+}
+
+type DetailOptions = {
   map: THREE.Texture;
   scale: number;
-  strength?: number;
+  top?: 'xz' | 'zx';
+  bump?: THREE.Texture;
+  bumpScale?: number;
+  bumpStrength?: number;
 };
 
 export function triplanarDetail(material: THREE.MeshStandardMaterial, options: DetailOptions): void {
-  const uniforms = {
-    uDetailMap: { value: options.map },
-    uDetailScale: { value: options.scale },
-    uDetailStrength: { value: options.strength ?? 1 },
-  };
-  material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, uniforms);
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        '#include <common>\nattribute float detail;\nvarying vec3 vRestPosition;\nvarying vec3 vRestNormal;\nvarying float vDetail;',
-      )
-      .replace(
-        '#include <begin_vertex>',
-        '#include <begin_vertex>\nvRestPosition = position;\nvRestNormal = normal;\nvDetail = detail;',
-      );
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        '#include <common>\nuniform sampler2D uDetailMap;\nuniform float uDetailScale;\nuniform float uDetailStrength;\nvarying vec3 vRestPosition;\nvarying vec3 vRestNormal;\nvarying float vDetail;',
-      )
-      .replace(
-        '#include <color_fragment>',
-        [
-          '#include <color_fragment>',
-          'vec3 triWeight = pow(abs(normalize(vRestNormal)), vec3(4.0));',
-          'triWeight /= triWeight.x + triWeight.y + triWeight.z;',
-          'vec3 triPos = vRestPosition * uDetailScale;',
-          'vec3 triColor = texture2D(uDetailMap, triPos.zy).rgb * triWeight.x + texture2D(uDetailMap, triPos.xz).rgb * triWeight.y + texture2D(uDetailMap, triPos.xy).rgb * triWeight.z;',
-          'diffuseColor.rgb *= mix(vec3(1.0), triColor, clamp(vDetail * uDetailStrength, 0.0, 1.0));',
-        ].join('\n'),
-      );
-  };
-  material.customProgramCacheKey = () => `detail:${options.map.uuid}`;
+  const top = options.top ?? 'xz';
+  const sample = (map: string, p: string, channels: string) =>
+    `texture2D(${map}, ${p}.zy).${channels} * triW.x + texture2D(${map}, ${p}.${top}).${channels} * triW.y + texture2D(${map}, ${p}.xy).${channels} * triW.z`;
+  const bump = [
+    'vec3 triB = vTriPosition * uTriBumpScale;',
+    `float triH = (${sample('uTriBump', 'triB', 'r')}) * uTriBumpStrength * clamp(vTriDetail, 0.0, 1.0);`,
+    'vec3 triSx = dFdx(-vViewPosition);',
+    'vec3 triSy = dFdy(-vViewPosition);',
+    'vec3 triR1 = cross(triSy, normal);',
+    'vec3 triR2 = cross(normal, triSx);',
+    'float triDet = dot(triSx, triR1) * faceDirection;',
+    'vec3 triGrad = sign(triDet) * (dFdx(triH) * triR1 + dFdy(triH) * triR2);',
+    'normal = normalize(abs(triDet) * normal - triGrad);',
+  ];
+  extendShader(
+    material,
+    `triplanar:${top}:${options.bump ? 1 : 0}`,
+    {
+      uTriMap: { value: options.map },
+      uTriScale: { value: options.scale },
+      uTriBump: { value: options.bump ?? options.map },
+      uTriBumpScale: { value: options.bumpScale ?? options.scale },
+      uTriBumpStrength: { value: options.bumpStrength ?? 0.01 },
+    },
+    {
+      common:
+        'attribute float detail;\nvarying vec3 vTriPosition;\nvarying vec3 vTriNormal;\nvarying float vTriDetail;',
+      begin_vertex: 'vTriPosition = position;\nvTriNormal = normal;\nvTriDetail = detail;',
+    },
+    {
+      common: [
+        'uniform sampler2D uTriMap;',
+        'uniform sampler2D uTriBump;',
+        'uniform float uTriScale;',
+        'uniform float uTriBumpScale;',
+        'uniform float uTriBumpStrength;',
+        'varying vec3 vTriPosition;',
+        'varying vec3 vTriNormal;',
+        'varying float vTriDetail;',
+      ].join('\n'),
+      color_fragment: [
+        'vec3 triW = pow(abs(normalize(vTriNormal)), vec3(4.0));',
+        'triW /= triW.x + triW.y + triW.z;',
+        'vec3 triP = vTriPosition * uTriScale;',
+        `vec3 triColor = ${sample('uTriMap', 'triP', 'rgb')};`,
+        'diffuseColor.rgb *= mix(vec3(1.0), triColor, clamp(vTriDetail, 0.0, 1.0));',
+      ].join('\n'),
+      normal_fragment_maps: options.bump ? bump.join('\n') : '',
+    },
+  );
+}
+
+export function sunVector(elevation: number, azimuth: number): THREE.Vector3 {
+  return new THREE.Vector3(
+    Math.cos(elevation) * Math.sin(azimuth),
+    Math.sin(elevation),
+    Math.cos(elevation) * Math.cos(azimuth),
+  );
 }
 
 export function rotate2(z: number, y: number, angle: number): [number, number] {
@@ -444,7 +568,7 @@ export function rotate2(z: number, y: number, angle: number): [number, number] {
   return [z * c - y * s, z * s + y * c];
 }
 
-export type LimbSolution = { upper: number; middle: number; lower: number };
+type LimbSolution = { upper: number; middle: number; lower: number };
 
 export function solveLimb(
   rootZ: number,

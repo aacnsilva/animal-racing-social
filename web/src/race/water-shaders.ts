@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { bufferGeometry } from './kit';
 
 export type WaterLook = {
   level: number;
@@ -15,7 +16,7 @@ export type WaterLook = {
   skyHorizon: string;
   sunColor: string;
   sunPower: number;
-  ceiling: [number, number, number, number];
+  ceiling?: [number, number, number, number];
 };
 
 export type WaterUniforms = {
@@ -57,7 +58,7 @@ export function waterUniforms(look: WaterLook, caustic: THREE.Texture, detail: T
     uSkyZenith: { value: new THREE.Color(look.skyZenith) },
     uSkyHorizon: { value: new THREE.Color(look.skyHorizon) },
     uSunColor: { value: new THREE.Color(look.sunColor).multiplyScalar(look.sunPower) },
-    uCeiling: { value: new THREE.Vector4(...look.ceiling) },
+    uCeiling: { value: new THREE.Vector4(...(look.ceiling ?? [0, 0, 0, 0])) },
     uViewport: { value: 720 },
   };
 }
@@ -617,12 +618,24 @@ void main() {
   return { mesh, direction };
 }
 
-function viewportHook(object: THREE.Object3D, uniforms: WaterUniforms): void {
+function points(geometry: THREE.BufferGeometry, uniforms: WaterUniforms, shader: THREE.ShaderMaterialParameters) {
+  const mesh = new THREE.Points(
+    geometry,
+    new THREE.ShaderMaterial({
+      ...shader,
+      uniforms: { ...uniforms, ...shader.uniforms },
+      transparent: true,
+      depthWrite: false,
+    }),
+  );
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 4;
   const size = new THREE.Vector2();
-  object.onBeforeRender = (renderer) => {
+  mesh.onBeforeRender = (renderer) => {
     renderer.getDrawingBufferSize(size);
     uniforms.uViewport.value = size.y;
   };
+  return mesh;
 }
 
 export type ParticleOptions = {
@@ -643,12 +656,9 @@ export function plankton(uniforms: WaterUniforms, random: () => number, options:
     traits[i * 2] = 0.4 + random() * random() * 1.6;
     traits[i * 2 + 1] = random() * 6.283;
   }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(seeds, 3));
-  geometry.setAttribute('aTrait', new THREE.Float32BufferAttribute(traits, 2));
-  const material = new THREE.ShaderMaterial({
+  const geometry = bufferGeometry({ position: seeds, aTrait: new THREE.Float32BufferAttribute(traits, 2) });
+  return points(geometry, uniforms, {
     uniforms: {
-      ...uniforms,
       uWrap3: { value: new THREE.Vector3(...options.wrap) },
       uSize: { value: options.size },
       uTint: { value: new THREE.Color(options.color) },
@@ -694,14 +704,7 @@ void main() {
   #include <colorspace_fragment>
 }
 `,
-    transparent: true,
-    depthWrite: false,
   });
-  const points = new THREE.Points(geometry, material);
-  points.frustumCulled = false;
-  points.renderOrder = 4;
-  viewportHook(points, uniforms);
-  return points;
 }
 
 export type BubbleSource = { x: number; y: number; z: number };
@@ -728,11 +731,8 @@ export function bubbleStreams(
       traits[i * 4 + 3] = burst + random() * 6.283;
     }
   });
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(origin, 3));
-  geometry.setAttribute('aTrait', new THREE.Float32BufferAttribute(traits, 4));
-  const material = new THREE.ShaderMaterial({
-    uniforms: { ...uniforms },
+  const geometry = bufferGeometry({ position: origin, aTrait: new THREE.Float32BufferAttribute(traits, 4) });
+  return points(geometry, uniforms, {
     vertexShader: `
 uniform float uTime;
 uniform float uLevel;
@@ -768,14 +768,7 @@ void main() {
   #include <colorspace_fragment>
 }
 `,
-    transparent: true,
-    depthWrite: false,
   });
-  const points = new THREE.Points(geometry, material);
-  points.frustumCulled = false;
-  points.renderOrder = 4;
-  viewportHook(points, uniforms);
-  return points;
 }
 
 export function backdropMaterial(uniforms: WaterUniforms): THREE.ShaderMaterial {

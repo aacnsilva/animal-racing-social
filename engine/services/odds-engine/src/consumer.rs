@@ -1,17 +1,17 @@
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use ars_infra::Res;
-use ars_infra::kafka::{MARKET_EVENTS, RACE_LIFECYCLE, RACE_TICKS};
+use ars_infra::kafka::{MARKET_EVENTS, RACE_LIFECYCLE, RACE_TICKS, consume};
 use ars_proto::envelope::Payload;
-use ars_proto::{EntrantInfo, Envelope, MarketOpened, RaceTick};
+use ars_proto::{
+    Envelope, MarketClosed, MarketOpened, MarketResulted, MarketVoided, RaceCancelled,
+    RaceFinished, RaceScheduled, RaceTick,
+};
 use race_engine_core::{EntrantState, RevealedEntrant};
-use rdkafka::Message;
-use rdkafka::consumer::Consumer;
-use rdkafka::message::BorrowedMessage;
 
+use crate::Shared;
 use crate::pricing::MarketKind;
-use crate::registry::{Market, MarketStatus, RaceInfo};
-use crate::state::Shared;
+use crate::registry::{Market, MarketStatus, RaceInfo, Registry};
 
 const GROUP: &str = "odds-engine";
 
@@ -40,68 +40,36 @@ fn flow(event_type: &str) -> Option<&'static str> {
 }
 
 pub async fn run(app: Shared, brokers: &str) -> Res<()> {
-    let consumer = ars_infra::kafka::consumer(
+    consume(
         brokers,
         GROUP,
         &[RACE_LIFECYCLE, MARKET_EVENTS, RACE_TICKS],
         "latest",
-    )?;
-    tracing::info!("consuming race.lifecycle, market.events, race.ticks as group odds-engine");
-    loop {
-        let message = match consumer.recv().await {
-            Ok(message) => message,
-            Err(err) => {
-                tracing::warn!("kafka receive error: {err}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+        false,
+        async |message, envelope| {
+            let event_type = ars_infra::envelope::event_type(&envelope);
+            if !traced(event_type) {
+                return handle(&app, envelope);
             }
-        };
-        let started = Instant::now();
-        let (event_type, ok) = process(&app, &message);
-        ars_infra::kafka::record_processed(
-            GROUP,
-            message.topic(),
-            event_type,
-            ok,
-            started.elapsed(),
-        );
-        if let Err(err) = consumer.store_offset_from_message(&message) {
-            tracing::warn!("store offset failed: {err}");
-        }
-    }
+            let span = ars_infra::kafka::process_span(GROUP, message, &envelope);
+            if let Some(flow) = flow(event_type) {
+                span.record("ars.flow", flow);
+            }
+            if let Some(Payload::RaceScheduled(scheduled)) = &envelope.payload {
+                span.record("race_class", scheduled.race_class.as_str());
+            }
+            let ok = span.in_scope(|| handle(&app, envelope));
+            if !ok {
+                span.record("otel.status_code", "error");
+            }
+            ok
+        },
+    )
+    .await
 }
 
-fn process(app: &Shared, message: &BorrowedMessage<'_>) -> (&'static str, bool) {
-    let Some(bytes) = message.payload() else {
-        return ("unknown", false);
-    };
-    let envelope = match ars_infra::envelope::decode(bytes) {
-        Ok(envelope) => envelope,
-        Err(err) => {
-            tracing::warn!("skipping undecodable message on {}: {err}", message.topic());
-            return ("unknown", false);
-        }
-    };
-    let event_type = ars_infra::envelope::event_type(&envelope);
-    if !traced(event_type) {
-        return (event_type, handle(app, envelope));
-    }
-    let span = ars_infra::kafka::process_span(GROUP, message, &envelope);
-    if let Some(flow) = flow(event_type) {
-        span.record("ars.flow", flow);
-    }
-    if let Some(Payload::RaceScheduled(scheduled)) = &envelope.payload {
-        span.record("race_class", scheduled.race_class.as_str());
-    }
-    let ok = span.in_scope(|| handle(app, envelope));
-    if !ok {
-        span.record("otel.status_code", "error");
-    }
-    (event_type, ok)
-}
-
-fn race_info(entrants: &[EntrantInfo], scheduled: &ars_proto::RaceScheduled) -> Option<RaceInfo> {
-    let entrants = ars_infra::convert::entrants_from_proto(entrants).ok()?;
+fn race_info(scheduled: &RaceScheduled) -> Option<RaceInfo> {
+    let entrants = ars_infra::convert::entrants_from_proto(&scheduled.entrants).ok()?;
     Some(RaceInfo {
         species: scheduled.species.clone(),
         race_class: scheduled.race_class.clone(),
@@ -114,46 +82,36 @@ fn race_info(entrants: &[EntrantInfo], scheduled: &ars_proto::RaceScheduled) -> 
 }
 
 fn age_ms(envelope: &Envelope) -> i64 {
-    match ars_infra::time::parse_rfc3339(&envelope.occurred_at) {
-        Some(occurred) => match SystemTime::now().duration_since(occurred) {
-            Ok(age) => i64::try_from(age.as_millis()).unwrap_or(i64::MAX),
-            Err(_) => 0,
-        },
-        None => 0,
-    }
+    ars_infra::time::parse_rfc3339(&envelope.occurred_at)
+        .and_then(|occurred| SystemTime::now().duration_since(occurred).ok())
+        .map_or(0, |age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn open_market(registry: &mut crate::registry::Registry, opened: &MarketOpened) -> bool {
+fn open_market(registry: &mut Registry, opened: &MarketOpened) -> bool {
     let params = serde_json::to_value(&opened.params).unwrap_or_default();
-    match MarketKind::from_json(&opened.r#type, &params) {
-        Ok(kind) => {
-            let previous = registry
-                .markets
-                .get(&opened.market_id)
-                .map_or(0, |market| market.price_version);
-            registry.markets.insert(
-                opened.market_id,
-                Market {
-                    market_id: opened.market_id,
-                    race_id: opened.race_id,
-                    kind,
-                    status: MarketStatus::Open,
-                    selections: opened
-                        .selections
-                        .iter()
-                        .map(|selection| (selection.selection_id, selection.entrant_id.clone()))
-                        .collect(),
-                    price_version: opened.price_version.max(previous),
-                },
-            );
-            registry.races.entry(opened.race_id).or_default();
-            true
-        }
-        Err(err) => {
-            tracing::warn!(marketId = %opened.market_id, "market {}: {err}", opened.market_id);
-            false
-        }
-    }
+    let Some(kind) = MarketKind::for_market(opened.market_id, &opened.r#type, &params) else {
+        return false;
+    };
+    let previous = registry
+        .markets
+        .get(&opened.market_id)
+        .map_or(0, |market| market.price_version);
+    let selections = opened
+        .selections
+        .iter()
+        .map(|selection| (selection.selection_id, selection.entrant_id.clone()))
+        .collect();
+    let market = Market {
+        market_id: opened.market_id,
+        race_id: opened.race_id,
+        kind,
+        status: MarketStatus::Open,
+        selections,
+        price_version: opened.price_version.max(previous),
+    };
+    registry.markets.insert(opened.market_id, market);
+    registry.races.entry(opened.race_id).or_default();
+    true
 }
 
 fn handle(app: &Shared, envelope: Envelope) -> bool {
@@ -166,22 +124,17 @@ fn handle(app: &Shared, envelope: Envelope) -> bool {
     };
     match payload {
         Payload::RaceScheduled(scheduled) => {
-            if let Some(info) = race_info(&scheduled.entrants, &scheduled) {
-                let entry = registry.races.entry(scheduled.race_id).or_default();
-                entry.info = Some(info);
-                entry.prepared = None;
-            } else {
+            let Some(info) = race_info(&scheduled) else {
                 tracing::warn!(raceId = %scheduled.race_id, "race {}: RaceScheduled with invalid entrants", scheduled.race_id);
                 return false;
-            }
+            };
+            let entry = registry.races.entry(scheduled.race_id).or_default();
+            entry.info = Some(info);
+            entry.prepared = None;
         }
-        Payload::RaceFinished(finished) => registry.drop_race(finished.race_id),
-        Payload::RaceCancelled(cancelled) => registry.drop_race(cancelled.race_id),
-        Payload::MarketOpened(opened) => {
-            if !open_market(&mut registry, &opened) {
-                return false;
-            }
-        }
+        Payload::RaceFinished(RaceFinished { race_id, .. })
+        | Payload::RaceCancelled(RaceCancelled { race_id, .. }) => registry.drop_race(race_id),
+        Payload::MarketOpened(opened) => return open_market(&mut registry, &opened),
         Payload::PriceUpdated(updated) => {
             if let Some(market) = registry.markets.get_mut(&updated.market_id) {
                 market.price_version = market.price_version.max(updated.price_version);
@@ -198,14 +151,10 @@ fn handle(app: &Shared, envelope: Envelope) -> bool {
                 market.price_version = market.price_version.max(resumed.price_version);
             }
         }
-        Payload::MarketClosed(closed) => {
-            registry.markets.remove(&closed.market_id);
-        }
-        Payload::MarketResulted(resulted) => {
-            registry.markets.remove(&resulted.market_id);
-        }
-        Payload::MarketVoided(voided) => {
-            registry.markets.remove(&voided.market_id);
+        Payload::MarketClosed(MarketClosed { market_id, .. })
+        | Payload::MarketResulted(MarketResulted { market_id, .. })
+        | Payload::MarketVoided(MarketVoided { market_id, .. }) => {
+            registry.markets.remove(&market_id);
         }
         Payload::LapCompleted(lap) => {
             if let Some(entry) = registry.races.get_mut(&lap.race_id) {
@@ -216,7 +165,7 @@ fn handle(app: &Shared, envelope: Envelope) -> bool {
             let race_id = tick.race_id;
             let stale = age > app.settings.stale_ms;
             if stale {
-                crate::metrics::stale_tick();
+                crate::STALE_TICKS.add(1, &[]);
             }
             let should_price = apply_tick(&mut registry, &tick) && !stale;
             let has_markets = registry
@@ -233,7 +182,7 @@ fn handle(app: &Shared, envelope: Envelope) -> bool {
     true
 }
 
-fn apply_tick(registry: &mut crate::registry::Registry, tick: &RaceTick) -> bool {
+fn apply_tick(registry: &mut Registry, tick: &RaceTick) -> bool {
     let entry = registry.races.entry(tick.race_id).or_default();
     if entry.live.tick.is_some_and(|known| known >= tick.tick) {
         return false;

@@ -16,10 +16,10 @@ fn load(args: &[String]) -> Result<Verification, String> {
     if script_bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         script_bytes = ars_infra::sealing::decompress(&script_bytes)?;
     }
-    let script = RaceScript::from_json_bytes(&script_bytes).map_err(|err| err.to_string())?;
+    let script = RaceScript::from_json_bytes(&script_bytes)?;
     let venues_text =
         std::fs::read_to_string(&venue_path).map_err(|err| format!("read {venue_path}: {err}"))?;
-    let venues = parse_venues(&venues_text).map_err(|err| err.to_string())?;
+    let venues = parse_venues(&venues_text)?;
     let venue = venues
         .into_iter()
         .find(|venue| {
@@ -33,9 +33,9 @@ fn load(args: &[String]) -> Result<Verification, String> {
         Some(path) => {
             let text =
                 std::fs::read_to_string(&path).map_err(|err| format!("read {path}: {err}"))?;
-            LoadedParams::from_json_str(&text).map_err(|err| err.to_string())?
+            LoadedParams::from_json_str(&text)?
         }
-        None => default_params().map_err(|err| err.to_string())?,
+        None => default_params()?,
     };
     Ok(verify_script_bytes(&params, &venue, &script_bytes))
 }

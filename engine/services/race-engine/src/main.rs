@@ -1,22 +1,33 @@
 mod api;
 mod cli;
-mod metrics;
 mod register;
 mod worker;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ars_infra::catalog::Catalog;
 use ars_infra::db::Db;
 use ars_infra::kafka::Producer;
 use ars_infra::sealing::Keyring;
-use ars_infra::{Res, config, telemetry};
+use ars_infra::telemetry::metrics::{counter, seconds};
+use ars_infra::{Res, config};
+use opentelemetry::metrics::{Counter, Histogram};
 
 #[derive(Debug)]
 pub struct AppState {
     pub db: Db,
     pub catalog: Catalog,
 }
+
+const ENGINE_BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+static SEAL_DURATION: LazyLock<Histogram<f64>> =
+    LazyLock::new(|| seconds("ars.engine.seal.duration", &ENGINE_BUCKETS));
+static PLAN_DURATION: LazyLock<Histogram<f64>> =
+    LazyLock::new(|| seconds("ars.engine.plan.duration", &ENGINE_BUCKETS));
+static SCRIPTS: LazyLock<Counter<u64>> = LazyLock::new(|| counter("ars.engine.scripts"));
 
 const USAGE: &str = "race-engine: generates and seals race scripts
 
@@ -28,55 +39,24 @@ USAGE:
 
 ENV: DATABASE_URL KAFKA_BROKERS PORT SCRIPT_KEYS SCRIPT_KEY_ID RUST_LOG OTEL_EXPORTER_OTLP_ENDPOINT OTEL_SERVICE_NAME OTEL_RESOURCE_ATTRIBUTES OTEL_SDK_DISABLED";
 
-#[expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "CLI usage, version and fatal argument errors go to the terminal before telemetry starts"
-)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--help" | "-h" | "help") => println!("{USAGE}"),
-        Some("--version" | "-V") => println!("race-engine {}", race_engine_core::ENGINE_VERSION),
-        Some("verify") => std::process::exit(cli::verify(&args[1..])),
-        Some(other) => {
-            eprintln!("unknown argument {other}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-        None => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            runtime.block_on(async {
-                telemetry::init("race-engine");
-                if let Err(err) = run().await {
-                    tracing::error!("{err}");
-                    telemetry::exit(1).await;
-                }
-            });
-        }
+    if args.first().is_some_and(|arg| arg == "verify") {
+        std::process::exit(cli::verify(&args[1..]));
     }
+    ars_infra::service::main("race-engine", USAGE, run);
 }
 
 async fn run() -> Res<()> {
-    telemetry::exit_on_signal();
     let keyring = Keyring::from_env()?;
-    let port: u16 = config::number("PORT", 7001);
     let brokers = config::kafka_brokers();
     let state = Arc::new(AppState {
         db: Db::new(&config::database_url(), 4),
-        catalog: Catalog::new(),
+        catalog: Catalog::default(),
     });
     state.db.wait_ready().await;
     register::register_engine_version(&state.db).await?;
     let producer = Producer::new(&brokers, "race-engine")?;
-    let http_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(err) = ars_infra::http::serve(port, api::router(http_state)).await {
-            tracing::error!("{err}");
-            telemetry::exit(1).await;
-        }
-    });
+    ars_infra::http::spawn(config::number("PORT", 7001), api::router(state.clone()));
     worker::run(state, producer, keyring, &brokers).await
 }

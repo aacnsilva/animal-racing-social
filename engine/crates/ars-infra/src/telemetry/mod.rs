@@ -240,10 +240,6 @@ pub async fn traced<T, E>(
     result
 }
 
-pub fn set_parent(span: &tracing::Span, parent: opentelemetry::Context) {
-    let _ = span.set_parent(parent);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,7 @@ import type { Segment, Species } from '../lib/types';
 import { buildAnimal, type AnimalRig } from './animals';
 import { bakeAtmosphere, sunSprite, type Atmosphere } from './atmosphere';
 import { rng } from './geometry';
+import { bufferGeometry, canvasTexture, stripIndices } from './kit';
 import { Particles, PARTICLE_STYLES } from './particles';
 import type { Frame, FrameEntrant, FrameSource } from './playback';
 import { Pipeline, softwareRendered } from './post';
@@ -13,7 +14,7 @@ import { buildWaterVenue, waterTheme } from './water';
 
 export type CameraMode = 'follow' | 'tv' | 'overview';
 
-export type SceneOptions = {
+type SceneOptions = {
   venueId: string;
   segments: Segment[];
   lapLength: number;
@@ -37,50 +38,42 @@ type Runner = {
   jitter: number;
 };
 
-const UP = new THREE.Vector3(0, 1, 0);
+const TAGS: Partial<Record<string, string>> = { SPRINTING: 'SPRINT', TIRED: 'TIRED', STUMBLED: 'STUMBLE', DNF: 'DNF' };
 const AHEAD = { x: 0, y: 0, z: 0, tx: 1, tz: 0, nx: 0, nz: 1 };
 
-function checkerTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 64;
-  canvas.height = 16;
-  const ctx = canvas.getContext('2d')!;
-  for (let x = 0; x < 16; x += 1) {
+function checkers(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  columns: number,
+  cell: number,
+  dark: string,
+  light: string,
+) {
+  for (let x = 0; x < columns; x += 1) {
     for (let y = 0; y < 4; y += 1) {
-      ctx.fillStyle = (x + y) % 2 ? '#111' : '#fafafa';
-      ctx.fillRect(x * 4, y * 4, 4, 4);
+      ctx.fillStyle = (x + y) % 2 ? dark : light;
+      ctx.fillRect(x0 + x * cell, y * cell, cell, cell);
     }
   }
-  const texture = new THREE.CanvasTexture(canvas);
+}
+
+function checkerTexture(): THREE.CanvasTexture {
+  const texture = canvasTexture(64, 16, (ctx) => checkers(ctx, 0, 16, 4, '#111', '#fafafa'), 1);
   texture.magFilter = THREE.NearestFilter;
-  texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
 }
 
 function bannerTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 1024;
-  canvas.height = 64;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#10161a';
-  ctx.fillRect(0, 0, 1024, 64);
-  for (const start of [0, 832]) {
-    for (let x = 0; x < 12; x += 1) {
-      for (let y = 0; y < 4; y += 1) {
-        ctx.fillStyle = (x + y) % 2 ? '#10161a' : '#f6f4ec';
-        ctx.fillRect(start + x * 16, y * 16, 16, 16);
-      }
-    }
-  }
-  ctx.fillStyle = '#f6f4ec';
-  ctx.font = '800 44px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('F I N I S H', 512, 34);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 8;
-  return texture;
+  return canvasTexture(1024, 64, (ctx) => {
+    ctx.fillStyle = '#10161a';
+    ctx.fillRect(0, 0, 1024, 64);
+    for (const start of [0, 832]) checkers(ctx, start, 12, 16, '#10161a', '#f6f4ec');
+    ctx.fillStyle = '#f6f4ec';
+    ctx.font = '800 44px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('F I N I S H', 512, 34);
+  });
 }
 
 function coast(finishedForMs: number | null, speed: number): number {
@@ -301,16 +294,8 @@ export class RaceScene {
 
     this.add(new THREE.HemisphereLight(colors.sky, colors.ground, 0.18));
     this.sun.castShadow = true;
-    const shadowCam = this.sun.shadow.camera;
-    shadowCam.left = -34;
-    shadowCam.right = 34;
-    shadowCam.top = 34;
-    shadowCam.bottom = -34;
-    shadowCam.near = 1;
-    shadowCam.far = 380;
-    this.sun.shadow.bias = -0.0004;
-    this.sun.shadow.normalBias = 0.05;
-    this.sun.shadow.radius = 2.5;
+    Object.assign(this.sun.shadow.camera, { left: -34, right: 34, top: 34, bottom: -34, near: 1, far: 380 });
+    Object.assign(this.sun.shadow, { bias: -0.0004, normalBias: 0.05, radius: 2.5 });
     this.add(this.sun);
     this.add(this.sun.target);
 
@@ -318,13 +303,13 @@ export class RaceScene {
       const water = buildWaterVenue(theme, track, random, colors);
       this.add(water.group);
       this.disposables.push(...water.textures);
-      this.animateWater = water.animate;
+      this.animateWater = water.update;
       this.patchWater = water.patchMaterial;
       water.setSun(this.atmosphere.sunDirection);
       const air = water.fog.air;
       this.scene.fog = new THREE.Fog(air.color, air.near, air.far);
-      if (water.indoor) {
-        this.scene.background = new THREE.Color(water.background.air ?? '#05080b');
+      if (water.backdrop) {
+        this.scene.background = new THREE.Color(water.backdrop);
         this.scene.backgroundIntensity = 1;
       }
     } else {
@@ -339,26 +324,18 @@ export class RaceScene {
     const checker = checkerTexture();
     const banner = bannerTexture();
     this.disposables.push(checker, banner);
-    const finishGeometry = new THREE.BufferGeometry();
-    const positions: number[] = [];
-    const uvs: number[] = [];
-    const index: number[] = [];
+    const position: number[] = [];
+    const uv: number[] = [];
     const steps = 12;
     for (let i = 0; i <= steps; i += 1) {
       const lateral = track.innerOffset() + ((track.outerOffset() - track.innerOffset()) * i) / steps;
-      const back = track.point(-0.7, lateral);
-      positions.push(back.x, back.y + 0.075, back.z);
-      const front = track.point(0.7, lateral);
-      positions.push(front.x, front.y + 0.075, front.z);
-      uvs.push(i / steps, 0, i / steps, 1);
-      if (i > 0) {
-        const base = (i - 1) * 2;
-        index.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+      for (const s of [-0.7, 0.7]) {
+        const p = track.point(s, lateral);
+        position.push(p.x, p.y + 0.075, p.z);
       }
+      uv.push(i / steps, 0, i / steps, 1);
     }
-    finishGeometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    finishGeometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    finishGeometry.setIndex(index);
+    const finishGeometry = bufferGeometry({ position, uv }, stripIndices(0, steps + 1));
     finishGeometry.computeVertexNormals();
     const finish = new THREE.Mesh(
       finishGeometry,
@@ -421,15 +398,13 @@ export class RaceScene {
       rig.root.rotation.order = 'YXZ';
       this.soak(rig.root);
       this.add(rig.root);
-      const label = document.createElement('div');
-      label.className = 'vlabel';
-      const num = document.createElement('span');
-      num.className = 'vlabel-num';
-      num.textContent = String(entrant.lane);
-      num.style.background = laneColor(entrant.lane);
-      num.style.color = laneText(entrant.lane);
-      const tag = document.createElement('span');
-      tag.className = 'vlabel-tag';
+      const label = Object.assign(document.createElement('div'), { className: 'vlabel' });
+      const num = Object.assign(document.createElement('span'), {
+        className: 'vlabel-num',
+        textContent: String(entrant.lane),
+      });
+      Object.assign(num.style, { background: laneColor(entrant.lane), color: laneText(entrant.lane) });
+      const tag = Object.assign(document.createElement('span'), { className: 'vlabel-tag' });
       tag.style.display = 'none';
       label.append(num, tag);
       this.labelLayer.appendChild(label);
@@ -502,18 +477,7 @@ export class RaceScene {
         );
       }
     }
-    const tag =
-      entrant.state === 'SPRINTING'
-        ? 'SPRINT'
-        : entrant.state === 'TIRED'
-          ? 'TIRED'
-          : entrant.state === 'STUMBLED'
-            ? 'STUMBLE'
-            : entrant.state === 'DNF'
-              ? 'DNF'
-              : entrant.state === 'FINISHED'
-                ? `#${entrant.pos}`
-                : '';
+    const tag = entrant.state === 'FINISHED' ? `#${entrant.pos}` : (TAGS[entrant.state] ?? '');
     if (tag !== runner.tagText) {
       runner.tagText = tag;
       runner.tag.textContent = tag;
@@ -549,35 +513,13 @@ export class RaceScene {
     }
     const focus = new THREE.Vector3();
     const f = this.focusPoint(frame, focus);
-    const tangent = new THREE.Vector3(f.tx, 0, f.tz);
-    const normal = new THREE.Vector3(f.nx, 0, f.nz);
-    const desiredPos = new THREE.Vector3();
-    const desiredTarget = new THREE.Vector3();
     const tall = this.species === 'GIRAFFE' ? 1.6 : this.species === 'OCTOPUS' ? 1.15 : 1;
-    if (this.mode === 'follow') {
-      desiredPos
-        .copy(focus)
-        .addScaledVector(tangent, -13.5 * tall)
-        .addScaledVector(normal, 6)
-        .addScaledVector(UP, 5.8 * tall);
-      desiredTarget
-        .copy(focus)
-        .addScaledVector(tangent, 9)
-        .addScaledVector(UP, 1.5 * tall);
-      this.camera.fov = 55;
-    } else {
-      desiredPos
-        .copy(focus)
-        .addScaledVector(normal, -26)
-        .addScaledVector(UP, 7 * tall)
-        .addScaledVector(tangent, 4);
-      desiredTarget
-        .copy(focus)
-        .addScaledVector(normal, 2)
-        .addScaledVector(UP, 1.4 * tall)
-        .addScaledVector(tangent, 2);
-      this.camera.fov = 38;
-    }
+    const around = (along: number, across: number, up: number) =>
+      new THREE.Vector3(f.tx * along + f.nx * across, up, f.tz * along + f.nz * across).add(focus);
+    const follow = this.mode === 'follow';
+    const desiredPos = follow ? around(-13.5 * tall, 6, 5.8 * tall) : around(4, -26, 7 * tall);
+    const desiredTarget = follow ? around(9, 0, 1.5 * tall) : around(2, 2, 1.4 * tall);
+    this.camera.fov = follow ? 55 : 38;
     if (this.snapCamera) {
       this.camPos.copy(desiredPos);
       this.camTarget.copy(desiredTarget);

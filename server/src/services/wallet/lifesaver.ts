@@ -81,7 +81,6 @@ export async function lifesaverClaim(
     type: 'LIFESAVER',
     refId: lifesaverRef(season.season_id, usage.count),
     balanceDelta: status.amount,
-    openStakeDelta: 0,
   });
   if (!result.applied) throw new ApiError(409, 'NOT_BUSTED', 'A lifesaver was just thrown to you');
   return { amount: status.amount, balance: result.state.balance, balanceBefore: wallet.balance };

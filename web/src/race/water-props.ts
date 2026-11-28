@@ -1,38 +1,12 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TrackPath } from '../lib/track';
-import { loft, type Ring } from './kit';
+import { bufferGeometry, loft, paint, stripIndices, type PaintFn, type Ring, type Tint } from './kit';
 
-export type PaintFn = (out: THREE.Color, p: THREE.Vector3, n: THREE.Vector3) => void;
-export type Tint = THREE.ColorRepresentation | PaintFn;
 export type Placement = { x: number; y: number; z: number; scale: number; rot: number; sy?: number; tilt?: number };
 export type Rect = { minX: number; maxX: number; minZ: number; maxZ: number };
 
 const KEEP = new Set(['position', 'normal', 'uv', 'color']);
-
-export function paint(geometry: THREE.BufferGeometry, tint: Tint): THREE.BufferGeometry {
-  const position = geometry.getAttribute('position');
-  const normal = geometry.getAttribute('normal');
-  const colors = new Float32Array(position.count * 3);
-  const color = new THREE.Color();
-  const p = new THREE.Vector3();
-  const n = new THREE.Vector3();
-  const base = typeof tint === 'function' ? null : new THREE.Color(tint);
-  for (let i = 0; i < position.count; i += 1) {
-    if (base) color.copy(base);
-    else if (typeof tint === 'function') {
-      color.set('#ffffff');
-      p.fromBufferAttribute(position, i);
-      n.fromBufferAttribute(normal, i);
-      tint(color, p, n);
-    }
-    colors[i * 3] = color.r;
-    colors[i * 3 + 1] = color.g;
-    colors[i * 3 + 2] = color.b;
-  }
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  return geometry;
-}
 
 export function prep(source: THREE.BufferGeometry, tint?: Tint): THREE.BufferGeometry {
   let geometry = source;
@@ -223,35 +197,23 @@ export function trackStrip(
   b: number,
   yA: number,
   yB: number,
-  step: number,
   uvScale: number,
   tint: Tint = '#ffffff',
 ): THREE.BufferGeometry {
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const normals: number[] = [];
-  const indices: number[] = [];
-  const samples = track.samples(step);
+  const position: number[] = [];
+  const uv: number[] = [];
   const p = { x: 0, y: 0, z: 0 };
-  samples.forEach((s, i) => {
+  const samples = track.samples(1.5);
+  for (const s of samples) {
     track.point(s, a, p);
-    positions.push(p.x, p.y + yA, p.z);
-    uvs.push(p.x * uvScale, p.z * uvScale);
+    position.push(p.x, p.y + yA, p.z);
+    uv.push(p.x * uvScale, p.z * uvScale);
     track.point(s, b, p);
-    positions.push(p.x, p.y + yB, p.z);
-    uvs.push(p.x * uvScale, p.z * uvScale);
-    normals.push(0, 1, 0, 0, 1, 0);
-    if (i > 0) {
-      const base = (i - 1) * 2;
-      if (track.winding > 0) indices.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
-      else indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
-    }
-  });
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setIndex(indices);
+    position.push(p.x, p.y + yB, p.z);
+    uv.push(p.x * uvScale, p.z * uvScale);
+  }
+  const normal = samples.flatMap(() => [0, 1, 0, 0, 1, 0]);
+  const geometry = bufferGeometry({ position, normal, uv }, stripIndices(0, samples.length, track.winding > 0));
   if (Math.abs(yA - yB) > 1e-3 || track.maxY > 0.05) geometry.computeVertexNormals();
   return paint(geometry, tint);
 }
@@ -262,17 +224,15 @@ export function trackTube(
   height: (s: number) => number,
   radius: number,
   sides: number,
-  step: number,
   uPerMetre: number,
   tint: Tint = '#ffffff',
 ): THREE.BufferGeometry {
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const normals: number[] = [];
-  const indices: number[] = [];
-  const samples = track.samples(step);
+  const position: number[] = [];
+  const uv: number[] = [];
+  const normal: number[] = [];
+  const index: number[] = [];
   const columns = sides + 1;
-  samples.forEach((s, i) => {
+  track.samples(1.5).forEach((s, i) => {
     const f = track.frame(s);
     const cx = f.x + f.nx * lateral;
     const cy = f.y + height(s);
@@ -281,22 +241,17 @@ export function trackTube(
       const angle = (j / sides) * Math.PI * 2;
       const c = Math.cos(angle);
       const sn = Math.sin(angle);
-      positions.push(cx + f.nx * c * radius, cy + sn * radius, cz + f.nz * c * radius);
-      normals.push(f.nx * c, sn, f.nz * c);
-      uvs.push(s * uPerMetre, j / sides);
+      position.push(cx + f.nx * c * radius, cy + sn * radius, cz + f.nz * c * radius);
+      normal.push(f.nx * c, sn, f.nz * c);
+      uv.push(s * uPerMetre, j / sides);
     }
     if (i > 0) {
       const p0 = (i - 1) * columns;
       const p1 = i * columns;
-      for (let j = 0; j < sides; j += 1) indices.push(p0 + j, p0 + j + 1, p1 + j, p0 + j + 1, p1 + j + 1, p1 + j);
+      for (let j = 0; j < sides; j += 1) index.push(p0 + j, p0 + j + 1, p1 + j, p0 + j + 1, p1 + j + 1, p1 + j);
     }
   });
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setIndex(indices);
-  return paint(orient(geometry), tint);
+  return paint(orient(bufferGeometry({ position, normal, uv }, index)), tint);
 }
 
 export function trackSkirt(
@@ -304,32 +259,22 @@ export function trackSkirt(
   lateral: number,
   top: number,
   outward: number,
-  step: number,
   uvScale: number,
   tint: Tint = '#ffffff',
 ): THREE.BufferGeometry {
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const normals: number[] = [];
-  const indices: number[] = [];
-  track.samples(step).forEach((s, i) => {
+  const position: number[] = [];
+  const uv: number[] = [];
+  const normal: number[] = [];
+  const samples = track.samples(1.5);
+  for (const s of samples) {
     const f = track.frame(s);
     const x = f.x + f.nx * lateral;
     const z = f.z + f.nz * lateral;
-    positions.push(x, -0.05, z, x, f.y + top, z);
-    normals.push(f.nx * outward, 0, f.nz * outward, f.nx * outward, 0, f.nz * outward);
-    uvs.push(s * uvScale, 0, s * uvScale, (f.y + top) * uvScale);
-    if (i > 0) {
-      const base = (i - 1) * 2;
-      indices.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
-    }
-  });
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setIndex(indices);
-  return paint(orient(geometry), tint);
+    position.push(x, -0.05, z, x, f.y + top, z);
+    normal.push(f.nx * outward, 0, f.nz * outward, f.nx * outward, 0, f.nz * outward);
+    uv.push(s * uvScale, 0, s * uvScale, (f.y + top) * uvScale);
+  }
+  return paint(orient(bufferGeometry({ position, normal, uv }, stripIndices(0, samples.length, true))), tint);
 }
 
 export function panel(
@@ -350,24 +295,18 @@ export function panel(
 }
 
 export function ground(rect: Rect, y: number, uvScale: number, tint: Tint = '#ffffff'): THREE.BufferGeometry {
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute(
-    'position',
-    new THREE.Float32BufferAttribute(
-      [rect.minX, y, rect.minZ, rect.maxX, y, rect.minZ, rect.minX, y, rect.maxZ, rect.maxX, y, rect.maxZ],
-      3,
+  const { minX, maxX, minZ, maxZ } = rect;
+  return paint(
+    bufferGeometry(
+      {
+        position: [minX, y, minZ, maxX, y, minZ, minX, y, maxZ, maxX, y, maxZ],
+        normal: [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
+        uv: [minX, minZ, maxX, minZ, minX, maxZ, maxX, maxZ].map((v) => v * uvScale),
+      },
+      [0, 2, 1, 1, 2, 3],
     ),
+    tint,
   );
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
-  geometry.setAttribute(
-    'uv',
-    new THREE.Float32BufferAttribute(
-      [rect.minX, rect.minZ, rect.maxX, rect.minZ, rect.minX, rect.maxZ, rect.maxX, rect.maxZ].map((v) => v * uvScale),
-      2,
-    ),
-  );
-  geometry.setIndex([0, 2, 1, 1, 2, 3]);
-  return paint(geometry, tint);
 }
 
 export function instanced(
@@ -410,26 +349,16 @@ export function scatter(
   innerClearance: number,
   heightAt?: (x: number, z: number) => number,
 ): Placement[] {
-  const reference = track.samples(3).map((s) => track.frame(s));
+  const near = nearestTrack(track, 3);
   const placements: Placement[] = [];
   let guard = 0;
   while (placements.length < count && guard < count * 40) {
     guard += 1;
     const x = area.minX + random() * (area.maxX - area.minX);
     const z = area.minZ + random() * (area.maxZ - area.minZ);
-    let best = Infinity;
-    let side = 0;
-    for (const f of reference) {
-      const dx = x - f.x;
-      const dz = z - f.z;
-      const dist = dx * dx + dz * dz;
-      if (dist < best) {
-        best = dist;
-        side = dx * f.nx + dz * f.nz;
-      }
-    }
-    const clearance = side > 0 ? track.outerOffset() + outerClearance : -track.innerOffset() + innerClearance;
-    if (Math.sqrt(best) < clearance) continue;
+    const hit = near(x, z);
+    const clearance = hit.side > 0 ? track.outerOffset() + outerClearance : -track.innerOffset() + innerClearance;
+    if (hit.dist < clearance) continue;
     placements.push({
       x,
       y: heightAt ? heightAt(x, z) : 0,
@@ -515,11 +444,10 @@ export function fishGeometry(back: string, belly: string, stripe: string | null)
   return new Batch().add(body, tint).add(tail, tint).add(fin, tint).build();
 }
 
-export type SchoolSpec = {
+type SchoolSpec = {
   centres: { x: number; z: number }[];
   perSchool: number;
-  minY: number;
-  maxY: number;
+  y: [number, number];
   radius: [number, number];
   size: [number, number];
   speed: [number, number];
@@ -539,7 +467,7 @@ export function school(
   const color = new THREE.Color();
   spec.centres.forEach((centre, c) => {
     const radius = spec.radius[0] + random() * (spec.radius[1] - spec.radius[0]);
-    const y = spec.minY + random() * (spec.maxY - spec.minY);
+    const y = spec.y[0] + random() * (spec.y[1] - spec.y[0]);
     const linear = spec.speed[0] + random() * (spec.speed[1] - spec.speed[0]);
     const direction = c % 2 ? 1 : -1;
     const start = random() * Math.PI * 2;
@@ -581,11 +509,11 @@ export function kelpGeometry(random: () => number, height: number): THREE.Buffer
   const leafB = new THREE.Color('#c2a63a');
   batch.add(tube(points, [0.07, 0.06, 0.05, 0.045, 0.04, 0.03, 0.02], 4, stem, 2, false));
   const blades = Math.round(height * 3);
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const normals: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
+  const position: number[] = [];
+  const color: number[] = [];
+  const normal: number[] = [];
+  const uv: number[] = [];
+  const index: number[] = [];
   const c = new THREE.Color();
   for (let k = 0; k < blades; k += 1) {
     const t = 0.12 + (k / blades) * 0.88;
@@ -595,8 +523,8 @@ export function kelpGeometry(random: () => number, height: number): THREE.Buffer
     const width = 0.15 + random() * 0.09;
     const dx = Math.cos(yaw);
     const dz = Math.sin(yaw);
-    const base = positions.length / 3;
     const segs = 4;
+    index.push(...stripIndices(position.length / 3, segs + 1));
     const wave = random() * 6;
     for (let s = 0; s <= segs; s += 1) {
       const f = s / segs;
@@ -607,25 +535,14 @@ export function kelpGeometry(random: () => number, height: number): THREE.Buffer
       const px = bx + dx * out - dz * curl;
       const py = by + rise;
       const pz = bz + dz * out + dx * curl;
-      positions.push(px - dz * w, py, pz + dx * w, px + dz * w, py, pz - dx * w);
-      normals.push(-dx * 0.3, 0.95, -dz * 0.3, -dx * 0.3, 0.95, -dz * 0.3);
-      uvs.push(0, f, 1, f);
+      position.push(px - dz * w, py, pz + dx * w, px + dz * w, py, pz - dx * w);
+      normal.push(-dx * 0.3, 0.95, -dz * 0.3, -dx * 0.3, 0.95, -dz * 0.3);
+      uv.push(0, f, 1, f);
       c.copy(leafA).lerp(leafB, f * 0.8 + random() * 0.2);
-      colors.push(c.r, c.g, c.b, c.r, c.g, c.b);
-      if (s > 0) {
-        const q = base + (s - 1) * 2;
-        indices.push(q, q + 1, q + 2, q + 1, q + 3, q + 2);
-      }
+      color.push(c.r, c.g, c.b, c.r, c.g, c.b);
     }
   }
-  const leaves = new THREE.BufferGeometry();
-  leaves.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  leaves.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  leaves.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  leaves.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  leaves.setIndex(indices);
-  batch.add(leaves);
-  return batch.build();
+  return batch.add(bufferGeometry({ position, normal, uv, color }, index)).build();
 }
 
 export function grassGeometry(
@@ -635,11 +552,11 @@ export function grassGeometry(
   low: string,
   high: string,
 ): THREE.BufferGeometry {
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const normals: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
+  const position: number[] = [];
+  const color: number[] = [];
+  const normal: number[] = [];
+  const uv: number[] = [];
+  const index: number[] = [];
   const a = new THREE.Color(low);
   const b = new THREE.Color(high);
   const c = new THREE.Color();
@@ -652,31 +569,21 @@ export function grassGeometry(
     const h = height * (0.55 + random() * 0.6);
     const lean = 0.15 + random() * 0.45;
     const width = 0.05 + random() * 0.05;
-    const base = positions.length / 3;
     const segs = 4;
+    index.push(...stripIndices(position.length / 3, segs + 1));
     for (let s = 0; s <= segs; s += 1) {
       const f = s / segs;
       const w = width * (1 - f * 0.85);
       const px = ox + dx * lean * f * f * h;
       const pz = oz + dz * lean * f * f * h;
-      positions.push(px - dz * w, f * h, pz + dx * w, px + dz * w, f * h, pz - dx * w);
-      normals.push(dx * 0.7, 0.7, dz * 0.7, dx * 0.7, 0.7, dz * 0.7);
-      uvs.push(0, f, 1, f);
+      position.push(px - dz * w, f * h, pz + dx * w, px + dz * w, f * h, pz - dx * w);
+      normal.push(dx * 0.7, 0.7, dz * 0.7, dx * 0.7, 0.7, dz * 0.7);
+      uv.push(0, f, 1, f);
       c.copy(a).lerp(b, f);
-      colors.push(c.r, c.g, c.b, c.r, c.g, c.b);
-      if (s > 0) {
-        const q = base + (s - 1) * 2;
-        indices.push(q, q + 1, q + 2, q + 1, q + 3, q + 2);
-      }
+      color.push(c.r, c.g, c.b, c.r, c.g, c.b);
     }
   }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geometry.setIndex(indices);
-  return geometry;
+  return bufferGeometry({ position, normal, uv, color }, index);
 }
 
 const branchTint: PaintFn = (out, p) => {

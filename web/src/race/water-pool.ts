@@ -1,14 +1,13 @@
 import * as THREE from 'three';
 import type { TrackPath } from '../lib/track';
+import { bufferGeometry, stripIndices, paint } from './kit';
 import {
   Batch,
   blob,
   fbm3,
   ground,
-  instanced,
   noise3,
   orient,
-  paint,
   panel,
   prep,
   trackSkirt,
@@ -17,9 +16,8 @@ import {
   tube,
   xf,
   type Placement,
-  type Rect,
 } from './water-props';
-import { Stage, planeSurface, sunFrom, type VenueHints } from './water-stage';
+import { frame, grow, planeSurface, rectSides, Stage, sunFrom, type Venue } from './water-stage';
 import { grassTexture, labelTexture, paverTextures, ropeTexture, tileTextures } from './water-textures';
 
 const DECK = 10.6;
@@ -42,23 +40,14 @@ function crossBar(
     track.point(s + half, a),
     track.point(s + half, b),
   ];
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute(
-    'position',
-    new THREE.Float32BufferAttribute(
-      corners.flatMap((p) => [p.x, p.y + y, p.z]),
-      3,
-    ),
+  const geometry = bufferGeometry(
+    {
+      position: corners.flatMap((p) => [p.x, p.y + y, p.z]),
+      normal: [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
+      uv: corners.flatMap((p) => [p.x / 4, p.z / 4]),
+    },
+    [0, 2, 1, 1, 2, 3],
   );
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
-  geometry.setAttribute(
-    'uv',
-    new THREE.Float32BufferAttribute(
-      corners.flatMap((p) => [p.x / 4, p.z / 4]),
-      2,
-    ),
-  );
-  geometry.setIndex([0, 2, 1, 1, 2, 3]);
   return paint(orient(geometry), tint);
 }
 
@@ -224,11 +213,11 @@ function palmTree(random: () => number, seed: number): THREE.BufferGeometry {
   );
   const top = spine[5];
   const fronds = 17;
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const uvs: number[] = [];
-  const colors: number[] = [];
-  const indices: number[] = [];
+  const position: number[] = [];
+  const normal: number[] = [];
+  const uv: number[] = [];
+  const color: number[] = [];
+  const index: number[] = [];
   for (let k = 0; k < fronds; k += 1) {
     const yaw = (k / fronds) * Math.PI * 2 + random() * 0.4;
     const length = 2.6 + random() * 0.9;
@@ -237,7 +226,7 @@ function palmTree(random: () => number, seed: number): THREE.BufferGeometry {
     const dz = Math.sin(yaw);
     const segs = 6;
     for (const sideSign of [-1, 1]) {
-      const base = positions.length / 3;
+      index.push(...stripIndices(position.length / 3, segs + 1));
       for (let s = 0; s <= segs; s += 1) {
         const f = s / segs;
         const out = f * length;
@@ -245,25 +234,15 @@ function palmTree(random: () => number, seed: number): THREE.BufferGeometry {
         const w = 0.26 * Math.sin(Math.PI * (0.08 + f * 0.9));
         const px = top[0] + dx * out;
         const pz = top[2] + dz * out;
-        positions.push(px, y, pz, px - dz * w * sideSign, y - w * 0.7, pz + dx * w * sideSign);
-        normals.push(0, 1, 0, -dz * 0.4 * sideSign, 0.9, dx * 0.4 * sideSign);
-        uvs.push(0, f, 1, f);
+        position.push(px, y, pz, px - dz * w * sideSign, y - w * 0.7, pz + dx * w * sideSign);
+        normal.push(0, 1, 0, -dz * 0.4 * sideSign, 0.9, dx * 0.4 * sideSign);
+        uv.push(0, f, 1, f);
         const g = 0.2 + f * 0.08 + random() * 0.03;
-        colors.push(0.035, g * 0.6, 0.02, 0.02, g * 0.45, 0.015);
-        if (s > 0) {
-          const q = base + (s - 1) * 2;
-          indices.push(q, q + 1, q + 2, q + 1, q + 3, q + 2);
-        }
+        color.push(0.035, g * 0.6, 0.02, 0.02, g * 0.45, 0.015);
       }
     }
   }
-  const leaves = new THREE.BufferGeometry();
-  leaves.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  leaves.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  leaves.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  leaves.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  leaves.setIndex(indices);
-  b.add(leaves);
+  b.add(bufferGeometry({ position, normal, uv, color }, index));
   b.add(new THREE.IcosahedronGeometry(0.3, 1), '#3b2c1c', xf(top[0], top[1] - 0.1, top[2]));
   return b.build();
 }
@@ -291,14 +270,8 @@ function poolHouse(length: number): THREE.BufferGeometry {
   return b.build();
 }
 
-export function buildPool(track: TrackPath, random: () => number): { stage: Stage; hints: VenueHints } {
-  const margin = 3;
-  const rect: Rect = {
-    minX: track.minX - margin,
-    maxX: track.maxX + margin,
-    minZ: track.minZ - margin,
-    maxZ: track.maxZ + margin,
-  };
+export function buildPool(track: TrackPath, random: () => number): Venue {
+  const rect = grow(track, 3);
   const width = rect.maxX - rect.minX;
   const depth = rect.maxZ - rect.minZ;
   const cx = (rect.minX + rect.maxX) / 2;
@@ -318,11 +291,8 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
     skyHorizon: '#c4e6f8',
     sunColor: '#fff2d2',
     sunPower: 5,
-    ceiling: [0, 0, 0, 0],
   });
-  const tiles = tileTextures('#e6f3f6', '#9fc4cf', 7);
-  stage.keep(tiles.map);
-  stage.keep(tiles.normalMap);
+  const tiles = stage.keepSet(tileTextures('#e6f3f6', '#9fc4cf', 7));
   const tileMaterial = stage.standard({
     map: tiles.map,
     normalMap: tiles.normalMap,
@@ -332,68 +302,41 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
   });
   const shell = new Batch();
   shell.copy(ground(rect, 0, 1 / 4));
-  const walls = [
-    { length: width, x: cx, z: rect.minZ, ry: 0, nx: 0, nz: 1 },
-    { length: width, x: cx, z: rect.maxZ, ry: Math.PI, nx: 0, nz: -1 },
-    { length: depth, x: rect.minX, z: cz, ry: Math.PI / 2, nx: 1, nz: 0 },
-    { length: depth, x: rect.maxX, z: cz, ry: -Math.PI / 2, nx: -1, nz: 0 },
-  ];
+  const walls = rectSides(rect);
   const labels = new Batch();
   const lamps = new Batch();
   for (const wall of walls) {
-    shell.copy(panel(wall.length, DECK, wall.length / 4, DECK / 4, xf(wall.x, DECK / 2, wall.z, wall.ry)));
-    shell.copy(
-      panel(
-        wall.length,
-        1.0,
-        wall.length / 4,
-        0.25,
-        xf(wall.x + wall.nx * 0.015, DECK - 0.5, wall.z + wall.nz * 0.015, wall.ry),
-        '#1c5fa3',
-      ),
-      new THREE.Matrix4(),
-    );
-    shell.copy(
-      panel(
-        wall.length,
-        0.5,
-        wall.length / 4,
-        0.125,
-        xf(wall.x + wall.nx * 0.015, 0.25, wall.z + wall.nz * 0.015, wall.ry),
-        '#2a6fb0',
-      ),
-      new THREE.Matrix4(),
-    );
+    shell.copy(panel(wall.length, DECK, wall.length / 4, DECK / 4, wall.at(0, 0, DECK / 2)));
+    for (const [height, y, tint] of [
+      [1.0, DECK - 0.5, '#1c5fa3'],
+      [0.5, 0.25, '#2a6fb0'],
+    ] as const) {
+      shell.copy(panel(wall.length, height, wall.length / 4, height / 4, wall.at(0, -0.015, y), tint));
+    }
     const count = Math.max(2, Math.round(wall.length / 16));
     for (let i = 0; i < count; i += 1) {
       const t = -wall.length / 2 + ((i + 0.5) * wall.length) / count;
-      const x = wall.x + Math.cos(wall.ry) * t + wall.nx * 0.03;
-      const z = wall.z - Math.sin(wall.ry) * t + wall.nz * 0.03;
-      lamps.add(new THREE.CircleGeometry(0.24, 18), '#ffffff', xf(x, LEVEL - 2.4, z, wall.ry));
-      if (i % 2 === 0) {
-        const lx = x + Math.cos(wall.ry) * 4;
-        const lz = z - Math.sin(wall.ry) * 4;
-        labels.copy(panel(1.5, 0.75, 1, 1, xf(lx, LEVEL - 1.35, lz, wall.ry)));
-      }
+      lamps.add(new THREE.CircleGeometry(0.24, 18), '#ffffff', wall.at(t, -0.03, LEVEL - 2.4));
+      if (i % 2 === 0) labels.copy(panel(1.5, 0.75, 1, 1, wall.at(t + 4, -0.03, LEVEL - 1.35)));
     }
   }
   if (track.maxY > 0.05) {
     const inside = track.innerOffset() - 1.4;
     const outside = track.outerOffset() + 1.4;
-    shell.copy(trackStrip(track, inside, outside, 0.004, 0.004, 1.5, 1 / 4));
-    shell.copy(trackSkirt(track, inside, 0.004, -1, 1.5, 1 / 4, '#cfe4ea'));
-    shell.copy(trackSkirt(track, outside, 0.004, 1, 1.5, 1 / 4, '#cfe4ea'));
+    shell.copy(trackStrip(track, inside, outside, 0.004, 0.004, 1 / 4));
+    shell.copy(trackSkirt(track, inside, 0.004, -1, 1 / 4, '#cfe4ea'));
+    shell.copy(trackSkirt(track, outside, 0.004, 1, 1 / 4, '#cfe4ea'));
   }
   const navy = '#0f1c36';
   for (let lane = 1; lane <= track.lanes; lane += 1) {
     const offset = track.laneOffset(lane);
-    shell.copy(trackStrip(track, offset - 0.13, offset + 0.13, 0.02, 0.02, 1.5, 1 / 4, navy));
+    shell.copy(trackStrip(track, offset - 0.13, offset + 0.13, 0.02, 0.02, 1 / 4, navy));
     for (let s = 0; s < track.lapLength - 12; s += 25) {
       shell.copy(crossBar(track, s + 4, offset - 0.5, offset + 0.5, 0.13, 0.021, navy));
     }
   }
   for (const lateral of [track.innerOffset() - 0.3, track.outerOffset() + 0.3]) {
-    shell.copy(trackStrip(track, lateral - 0.22, lateral + 0.22, 0.02, 0.02, 1.5, 1 / 4, '#1c5fa3'));
+    shell.copy(trackStrip(track, lateral - 0.22, lateral + 0.22, 0.02, 0.02, 1 / 4, '#1c5fa3'));
   }
   stage.mesh(shell.build(), tileMaterial, 'receive');
 
@@ -405,17 +348,14 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
   const ropes = new Batch();
   for (let k = 0; k <= track.lanes; k += 1) {
     const lateral = track.innerOffset() + k * 1.4;
-    ropes.copy(
-      trackTube(track, lateral, (s) => LEVEL - 0.02 - track.frame(s).y, 0.085, 4, 1.5, 1 / 3),
-      new THREE.Matrix4(),
-    );
+    ropes.copy(trackTube(track, lateral, (s) => LEVEL - 0.02 - track.frame(s).y, 0.085, 4, 1 / 3));
   }
   const metal = new Batch();
   const steel = '#cfd6da';
   const post = prep(new THREE.CylinderGeometry(0.03, 0.03, 0.75, 5), steel);
   const foot = prep(new THREE.CylinderGeometry(0.16, 0.2, 0.08, 8), '#8f989e');
   for (const lateral of [track.innerOffset() - 0.3, track.outerOffset() + 0.3]) {
-    ropes.copy(trackTube(track, lateral, () => 0.75, 0.11, 6, 1.5, 1 / 3));
+    ropes.copy(trackTube(track, lateral, () => 0.75, 0.11, 6, 1 / 3));
     for (const s of track.samples(10).slice(1)) {
       const p = track.point(s, lateral);
       metal.copy(post, xf(p.x, p.y + 0.375, p.z));
@@ -427,39 +367,16 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
   stage.mesh(ropes.build(), stage.standard({ map: ropeMap, roughness: 0.5 }), 'cast');
 
   const matte = new Batch();
-  const outer: Rect = {
-    minX: rect.minX - DECK_WIDTH,
-    maxX: rect.maxX + DECK_WIDTH,
-    minZ: rect.minZ - DECK_WIDTH,
-    maxZ: rect.maxZ + DECK_WIDTH,
-  };
+  const outer = grow(rect, DECK_WIDTH);
   const deck = new Batch();
   const coping = '#f2efe6';
   const grate = '#3d444a';
-  for (const area of [
-    { minX: outer.minX, maxX: outer.maxX, minZ: rect.maxZ, maxZ: outer.maxZ },
-    { minX: outer.minX, maxX: outer.maxX, minZ: outer.minZ, maxZ: rect.minZ },
-    { minX: outer.minX, maxX: rect.minX, minZ: rect.minZ, maxZ: rect.maxZ },
-    { minX: rect.maxX, maxX: outer.maxX, minZ: rect.minZ, maxZ: rect.maxZ },
-  ]) {
-    deck.copy(ground(area, DECK, 1 / 3));
-  }
+  for (const area of frame(rect, outer)) deck.copy(ground(area, DECK, 1 / 3));
   for (const wall of walls) {
-    const along = wall.length + 1.3;
-    matte.add(
-      new THREE.BoxGeometry(along, 0.16, 0.62),
-      coping,
-      xf(wall.x - wall.nx * 0.26, DECK - 0.02, wall.z - wall.nz * 0.26, wall.ry),
-    );
-    matte.add(
-      new THREE.BoxGeometry(along + 1.2, 0.03, 0.3),
-      grate,
-      xf(wall.x - wall.nx * 0.75, DECK, wall.z - wall.nz * 0.75, wall.ry),
-    );
+    matte.add(new THREE.BoxGeometry(wall.length + 1.3, 0.16, 0.62), coping, wall.at(0, 0.26, DECK - 0.02));
+    matte.add(new THREE.BoxGeometry(wall.length + 2.5, 0.03, 0.3), grate, wall.at(0, 0.75, DECK));
   }
-  const pavers = paverTextures(19);
-  stage.keep(pavers.map);
-  stage.keep(pavers.normalMap);
+  const pavers = stage.keepSet(paverTextures(19));
   stage.mesh(
     deck.build(),
     stage.standard(
@@ -471,14 +388,8 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
 
   const far = Math.max(width, depth) * 4;
   const lawn = new Batch();
-  for (const area of [
-    { minX: cx - far, maxX: cx + far, minZ: outer.maxZ, maxZ: cz + far },
-    { minX: cx - far, maxX: cx + far, minZ: cz - far, maxZ: outer.minZ },
-    { minX: cx - far, maxX: outer.minX, minZ: outer.minZ, maxZ: outer.maxZ },
-    { minX: outer.maxX, maxX: cx + far, minZ: outer.minZ, maxZ: outer.maxZ },
-  ]) {
-    lawn.copy(ground(area, DECK - 0.03, 1 / 5));
-  }
+  const horizon = { minX: cx - far, maxX: cx + far, minZ: cz - far, maxZ: cz + far };
+  for (const area of frame(outer, horizon)) lawn.copy(ground(area, DECK - 0.03, 1 / 5));
   const grass = stage.keep(grassTexture(5));
   stage.mesh(
     lawn.build(),
@@ -535,7 +446,7 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
   const house = poolHouse(Math.min(60, depth * 0.7));
   matte.copy(house, xf(outer.maxX + 6, DECK - 0.03, cz, 0));
 
-  const pennants = { positions: [] as number[], colors: [] as number[], normals: [] as number[], uvs: [] as number[] };
+  const pennants = { position: [] as number[], color: [] as number[], normal: [] as number[], uv: [] as number[] };
   const flagColors = ['#d62828', '#f4f4f0', '#1d4ed8', '#ffc914'].map((c) => new THREE.Color(c));
   for (const x of [rect.minX + 5, rect.maxX - 5]) {
     for (const z of [rect.minZ - 1, rect.maxZ + 1]) {
@@ -546,19 +457,18 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
     for (let i = 0; i < count; i += 1) {
       const z = rect.minZ - 0.5 + (i + 0.5) * 0.55;
       const c = flagColors[i % flagColors.length];
-      pennants.positions.push(x, DECK + 2.09, z - 0.2, x, DECK + 2.09, z + 0.2, x, DECK + 1.62, z);
-      pennants.normals.push(1, 0, 0, 1, 0, 0, 1, 0, 0);
-      pennants.uvs.push(0, 0, 1, 0, 0.5, 1);
-      pennants.colors.push(c.r, c.g, c.b, c.r, c.g, c.b, c.r, c.g, c.b);
+      pennants.position.push(x, DECK + 2.09, z - 0.2, x, DECK + 2.09, z + 0.2, x, DECK + 1.62, z);
+      pennants.normal.push(1, 0, 0, 1, 0, 0, 1, 0, 0);
+      pennants.uv.push(0, 0, 1, 0, 0.5, 1);
+      pennants.color.push(c.r, c.g, c.b, c.r, c.g, c.b, c.r, c.g, c.b);
     }
   }
-  const pennantGeometry = new THREE.BufferGeometry();
-  pennantGeometry.setAttribute('position', new THREE.Float32BufferAttribute(pennants.positions, 3));
-  pennantGeometry.setAttribute('normal', new THREE.Float32BufferAttribute(pennants.normals, 3));
-  pennantGeometry.setAttribute('uv', new THREE.Float32BufferAttribute(pennants.uvs, 2));
-  pennantGeometry.setAttribute('color', new THREE.Float32BufferAttribute(pennants.colors, 3));
-  pennantGeometry.setIndex(Array.from({ length: pennants.positions.length / 3 }, (_, i) => i));
-  matte.add(pennantGeometry);
+  matte.add(
+    bufferGeometry(
+      pennants,
+      Array.from({ length: pennants.position.length / 3 }, (_, i) => i),
+    ),
+  );
 
   stage.mesh(
     matte.build(),
@@ -582,14 +492,14 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
   const jitter = (_i: number, out: THREE.Color) => {
     out.setRGB(0.8 + random() * 0.4, 0.8 + random() * 0.4, 0.75 + random() * 0.4);
   };
-  stage.add(stage.shade(instanced(roundTree(random, 41), treeMaterial, spots, jitter), 'receive'));
+  stage.instances(roundTree(random, 41), treeMaterial, spots, jitter, 'receive');
   const palms: Placement[] = [];
   for (const z of [outer.minZ + 1.2, outer.maxZ - 1.2]) {
     for (let x = outer.minX + 3; x < outer.maxX; x += 17) {
       palms.push({ x: x + random() * 3, y: DECK, z, scale: 0.9 + random() * 0.35, rot: random() * 6.28 });
     }
   }
-  stage.add(stage.shade(instanced(palmTree(random, 9), treeMaterial, palms, jitter), 'cast'));
+  stage.instances(palmTree(random, 9), treeMaterial, palms, jitter, 'cast');
 
   stage.surface(planeSurface(rect, LEVEL, 6), {
     floorMap: tiles.map,
@@ -611,18 +521,5 @@ export function buildPool(track: TrackPath, random: () => number): { stage: Stag
   });
   stage.bubbles(jets, 14);
 
-  return {
-    stage,
-    hints: {
-      fog: {
-        water: { color: '#3fa9d2', near: 1, far: 120 },
-        air: { color: '#cfe6f4', near: track.size * 1.5, far: track.size * 6 },
-      },
-      background: { water: '#3fa9d2', air: null },
-      sun: { direction: SUN.clone(), color: '#fff4e0', intensity: 3.4 },
-      ambient: { sky: '#bfe3f7', ground: '#6fb7d6', intensity: 1.1 },
-      environmentIntensity: 0.35,
-      indoor: false,
-    },
-  };
+  return { stage, air: { color: '#cfe6f4', near: track.size * 1.5, far: track.size * 6 } };
 }

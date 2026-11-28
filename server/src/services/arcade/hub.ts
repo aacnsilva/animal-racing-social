@@ -35,12 +35,10 @@ export class Hub {
   }
 
   private members(room: Room): Socket[] {
-    const sockets: Socket[] = [];
-    for (const player of room.players.values()) {
+    return [...room.players.values()].flatMap((player) => {
       const socket = player.connected ? this.byUser.get(player.id) : undefined;
-      if (socket && this.conns.get(socket)?.room === room) sockets.push(socket);
-    }
-    return sockets;
+      return socket && this.conns.get(socket)?.room === room ? [socket] : [];
+    });
   }
 
   private publish(room: Room, now: number): void {
@@ -63,20 +61,15 @@ export class Hub {
     const species = isSpecies(message.species) ? message.species : 'HORSE';
     let room: Room | undefined;
     if (message.code === undefined || message.code === null) {
-      if (this.rooms.size >= MAX_ROOMS) {
-        this.fail(socket, { code: 'UNAVAILABLE', message: 'All rooms are busy, try again in a minute' });
-        return;
-      }
+      if (this.rooms.size >= MAX_ROOMS)
+        return this.fail(socket, { code: 'UNAVAILABLE', message: 'All rooms are busy, try again in a minute' });
       let code = randomCode(this.random);
       while (this.rooms.has(code)) code = randomCode(this.random);
       room = new Room(code, claims.sub, now);
     } else {
       const code = normalizeCode(message.code);
       room = code ? this.rooms.get(code) : undefined;
-      if (!room) {
-        this.fail(socket, { code: 'ROOM_NOT_FOUND', message: 'No room with that code' });
-        return;
-      }
+      if (!room) return this.fail(socket, { code: 'ROOM_NOT_FOUND', message: 'No room with that code' });
     }
     const previous = this.byUser.get(claims.sub);
     if (previous && previous !== socket) {
@@ -86,10 +79,7 @@ export class Hub {
       previous.close(4001, 'REPLACED');
     }
     const error = room.join(claims.sub, claims.name, species);
-    if (error) {
-      this.fail(socket, error);
-      return;
-    }
+    if (error) return this.fail(socket, error);
     this.rooms.set(room.code, room);
     conn.userId = claims.sub;
     conn.name = claims.name;
@@ -112,10 +102,7 @@ export class Hub {
       conn.messages = 0;
     }
     conn.messages += 1;
-    if (conn.messages > MAX_MESSAGES_PER_SECOND) {
-      socket.close(4429, 'RATE_LIMITED');
-      return;
-    }
+    if (conn.messages > MAX_MESSAGES_PER_SECOND) return socket.close(4429, 'RATE_LIMITED');
     let message: unknown;
     try {
       message = JSON.parse(raw);
@@ -123,20 +110,14 @@ export class Hub {
       return;
     }
     if (!isRecord(message) || typeof message.t !== 'string') return;
-    if (message.t === 'ping') {
-      socket.send(JSON.stringify({ t: 'pong', c: message.c, s: now }));
-      return;
-    }
+    if (message.t === 'ping') return socket.send(JSON.stringify({ t: 'pong', c: message.c, s: now }));
     if (message.t === 'hello') {
       if (conn.userId === null) this.hello(socket, conn, message, now);
       return;
     }
     const room = conn.room;
     const userId = conn.userId;
-    if (!room || userId === null) {
-      this.fail(socket, { code: 'NOT_IN_ROOM', message: 'Join a room first' });
-      return;
-    }
+    if (!room || userId === null) return this.fail(socket, { code: 'NOT_IN_ROOM', message: 'Join a room first' });
     let error: ArcadeError | null = null;
     switch (message.t) {
       case 's':

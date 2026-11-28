@@ -1,7 +1,9 @@
 import { env } from '../../lib/config.ts';
 import { verifyJwt } from '../../lib/crypto.ts';
+import { decodeCursor, pageLimit } from '../../lib/cursor.ts';
 import { one, type Pool, type Row } from '../../lib/db.ts';
 import { ApiError, isRecord, type Ctx } from '../../lib/http.ts';
+import { iso } from '../../lib/time.ts';
 import type { Producer } from 'kafkajs';
 import type { Redis } from '../../lib/redis.ts';
 
@@ -86,5 +88,24 @@ export function userJson(row: Row, providers: string[]) {
     role: row.role,
     providers,
     createdAt: row.created_at.toISOString(),
+  };
+}
+
+export function paging(ctx: Ctx, fallback?: number) {
+  const limit = pageLimit(ctx.query, fallback);
+  const cursor = decodeCursor(ctx.query.get('cursor'));
+  return { limit, cursor: [cursor?.[0] ?? null, cursor?.[1] ?? '0'] as const };
+}
+
+export function ledgerJson(row: Row, note: string | null) {
+  return {
+    entryId: row.entry_id,
+    seasonId: row.season_id,
+    type: row.type,
+    amount: Number(row.amount),
+    refId: row.ref_id,
+    balanceAfter: Number(row.balance_after),
+    note,
+    createdAt: iso(row.created_at),
   };
 }

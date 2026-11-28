@@ -1,6 +1,6 @@
 mod support;
 
-use race_engine_core::{PreparedRace, fast_rng, plan_race, simulate, simulate_from};
+use race_engine_core::{fast_rng, plan_race, simulate, simulate_from};
 
 #[test]
 fn varied_fields_produce_several_winners_and_beatable_favourites() {
@@ -20,8 +20,7 @@ fn varied_fields_produce_several_winners_and_beatable_favourites() {
     ] {
         let venue = support::venue(venue_id);
         let field = support::varied_field(species, 8, field_seed);
-        let plan = plan_race(&params, &venue, species, &venue.class, &field).expect("plan");
-        let race = PreparedRace::new(&params, &venue, species, plan.laps, &field).expect("race");
+        let (_, race) = support::planned_race(&params, &venue, species, &field);
         let mut rng = fast_rng([field_seed; 32]);
         let runs = 300;
         let mut wins = vec![0u32; field.len()];

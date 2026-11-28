@@ -1,18 +1,9 @@
 import * as THREE from 'three';
 import type { EntrantState } from '../../lib/types';
-import { ball, pixelTexture, tileFbm, type Vec3 } from '../kit';
-import {
-  AquaticBuilder,
-  aquaticSkin,
-  chainWeights,
-  foil,
-  Profile,
-  revise,
-  type FoilStation,
-  type Section,
-} from './aquaticKit';
-import { addMermaid, mermaidMaterial } from './mermaid';
-import { addEffects, atlasCell, BLANK_UV, gearAtlas, laneIndex, smooth, stateTint, type AnimalRig } from './rig';
+import { ball, pixelTexture, tileFbm, type Vec3, triplanarDetail, memo } from '../kit';
+import { chainWeights, foil, Profile, revise, type FoilStation, type Section } from './aquaticKit';
+import { addSaddle, mermaidMaterial } from './mermaid';
+import { laneIndex, smooth, Vitals, type AnimalRig, RigBuilder } from './rig';
 
 type Pattern = 'plain' | 'stripes' | 'spots';
 
@@ -58,16 +49,12 @@ const VARIANTS: Variant[] = [
   },
 ];
 
-const textures = new Map<Pattern, THREE.Texture>();
-
-function skinTexture(pattern: Pattern): THREE.Texture {
-  const cached = textures.get(pattern);
-  if (cached) return cached;
+const skinTexture = memo((pattern: Pattern) => {
   const size = 256;
   const fine = tileFbm(size, 20, 3, 5);
   const broad = tileFbm(size, 4, 3, 29);
   const blot = tileFbm(size, 10, 2, 47);
-  const texture = pixelTexture(size, (x, _, i) => {
+  return pixelTexture(size, (x, _, i) => {
     let value = 0.84 + fine[i] * 0.12 + broad[i] * 0.12;
     if (pattern === 'stripes') {
       const u = (x / size) * 13 + (broad[i] - 0.5) * 1.6;
@@ -77,9 +64,7 @@ function skinTexture(pattern: Pattern): THREE.Texture {
     if (pattern === 'spots') value = 0.36 + 0.06 * fine[i] + 0.62 * smooth(0.63, 0.7, blot[i]);
     return [value, value, value];
   });
-  textures.set(pattern, texture);
-  return texture;
-}
+});
 
 const JOINTS: [number, string][] = [
   [-0.85, 'body'],
@@ -124,7 +109,7 @@ export function buildShark(laneHex: string): AnimalRig {
   ];
   const profile = new Profile(sections);
 
-  const b = new AquaticBuilder();
+  const b = new RigBuilder();
   b.addBone('body', '', [0, 1.1, 0.3]);
   b.addBone('head', 'body', [0, 1.1, 0.85]);
   SPINE.forEach((name, i) => b.addBone(name, i ? SPINE[i - 1] : 'body', [0, 1.1, SPINE_Z[i]]));
@@ -163,11 +148,7 @@ export function buildShark(laneHex: string): AnimalRig {
   const withWeights = (stations: Omit<FoilStation, 'w'>[], fixed?: string): FoilStation[] =>
     stations.map((s) => ({ ...s, w: fixed ?? wz(s.p[2]) }));
   const f = variant.fin;
-  const backY = (z: number) => {
-    const s = profile.at(z);
-    return s.y + s.ry;
-  };
-  const d0 = backY(-0.2) - 0.07;
+  const d0 = profile.top(-0.2) - 0.07;
   b.skin.push(
     foil(
       b,
@@ -184,9 +165,9 @@ export function buildShark(laneHex: string): AnimalRig {
     foil(
       b,
       withWeights([
-        { p: [0, backY(-0.84) - 0.03, -0.84], chord: 0.15, thick: 0.03 },
-        { p: [0, backY(-0.84) + 0.05, -0.91], chord: 0.09, thick: 0.016 },
-        { p: [0, backY(-0.84) + 0.1, -0.985], chord: 0.012, thick: 0.005 },
+        { p: [0, profile.top(-0.84) - 0.03, -0.84], chord: 0.15, thick: 0.03 },
+        { p: [0, profile.top(-0.84) + 0.05, -0.91], chord: 0.09, thick: 0.016 },
+        { p: [0, profile.top(-0.84) + 0.1, -0.985], chord: 0.012, thick: 0.005 },
       ]),
       { ref: [1, 0, 0], detail: finDetail, sub: 2, paint: finPaint(top, 0.7) },
     ),
@@ -286,57 +267,23 @@ export function buildShark(laneHex: string): AnimalRig {
     ),
   );
 
-  const blank = { uvRect: BLANK_UV };
-  const leather = '#2a1a12';
-  b.gear.push(
-    b.loft(
-      [0.1, 0.27, 0.44, 0.62].map((z) => profile.ring(z, 0.012, wz(z))),
-      { color: '#ffffff', uvRect: atlasCell(index), segments: 18, sub: 3, arc: [-0.22, Math.PI + 0.22] },
-    ),
-  );
-  for (const [z0, z1] of [
-    [0.565, 0.635],
-    [0.09, 0.14],
-  ]) {
-    b.gear.push(
-      b.loft([profile.ring(z0, 0.018, wz(z0)), profile.ring(z1, 0.018, wz(z1))], {
-        color: leather,
-        ...blank,
-        segments: 20,
-        sub: 1,
-        capStart: false,
-        capEnd: false,
-      }),
-    );
-  }
-  const handleZ = 0.6;
-  const handleY = backY(handleZ) + 0.012;
-  b.gear.push(
-    b.loft(
-      [
-        { p: [-0.085, handleY - 0.02, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [-0.075, handleY + 0.06, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [0, handleY + 0.085, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [0.075, handleY + 0.06, handleZ], rx: 0.013, ry: 0.013 },
-        { p: [0.085, handleY - 0.02, handleZ], rx: 0.013, ry: 0.013 },
-      ],
-      { color: '#d6d9dd', ...blank, ref: [0, 0, 1], segments: 6, sub: 3, weights: wz(handleZ) },
-    ),
-  );
-
-  const seatZ = 0.3;
-  const seatY = backY(seatZ) + 0.085;
   const ride = (x: number, z: number, lift: number): Vec3 => {
     const s = profile.at(z);
     const inside = Math.max(0, 1 - (x / s.rx) ** 2);
     return [x, s.y + s.ry * Math.sqrt(inside) + lift, z];
   };
-  const pose = addMermaid(b, {
-    parent: 'body',
-    seat: [0, seatY, seatZ],
+  const pose = addSaddle(b, profile, {
+    weights: wz,
+    cloth: [0.1, 0.27, 0.44, 0.62],
+    arc: 0.22,
+    straps: [
+      [0.565, 0.635],
+      [0.09, 0.14],
+    ],
+    handleZ: 0.6,
+    seatZ: 0.3,
     lean: 0.62,
-    hand: [0.07, handleY + 0.07, handleZ - 0.005],
-    tail: [
+    tail: () => [
       ride(0.1, 0.04, 0.09),
       ride(0.15, -0.2, 0.11),
       ride(0.15, -0.42, 0.15),
@@ -355,20 +302,12 @@ export function buildShark(laneHex: string): AnimalRig {
     clearcoat: 0.4,
     clearcoatRoughness: 0.35,
   });
-  aquaticSkin(skinMaterial, {
+  triplanarDetail(skinMaterial, {
     map: skinTexture(variant.pattern),
+    top: 'zx',
     scale: variant.pattern === 'stripes' ? 0.5 : variant.pattern === 'spots' ? 1.1 : 1.7,
   });
-  const gearMaterial = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: gearAtlas(),
-    roughness: 0.62,
-    side: THREE.DoubleSide,
-  });
-  const riderMaterial = mermaidMaterial();
-  const mesh = b.build([skinMaterial, gearMaterial, riderMaterial]);
-  const root = new THREE.Group();
-  root.add(mesh);
+  const root = b.build(skinMaterial, mermaidMaterial());
 
   const bodyBone = b.bone('body');
   const headBone = b.bone('head');
@@ -377,24 +316,13 @@ export function buildShark(laneHex: string): AnimalRig {
   const pecL = b.bone('pecL');
   const pecR = b.bone('pecR');
   const restY = bodyBone.position.y;
-  const effects = addEffects(root, bodyBone, lane, 2.8, 1.05);
-  const tint = stateTint([skinMaterial, gearMaterial, riderMaterial]);
+  const vitals = new Vitals(root, bodyBone, lane, 2.8, b.materials, { ringRadius: 1.05 });
   let phase = seed;
-  let pace = 0;
-  let wobble = 0;
-  let weary = 0;
-  let glory = 0;
-  let limp = 0;
   const angles = [0, 0, 0, 0, 0, 0];
 
   const update = (state: EntrantState, speed: number, dt: number, time: number) => {
-    const target = state === 'DNF' ? 0 : speed;
-    pace += (target - pace) * Math.min(1, dt * 6);
-    const v = pace;
-    wobble += ((state === 'STUMBLED' ? 1 : 0) - wobble) * Math.min(1, dt * (state === 'STUMBLED' ? 6 : 2.5));
-    weary += ((state === 'TIRED' ? 1 : 0) - weary) * Math.min(1, dt * 2);
-    glory += ((state === 'FINISHED' ? 1 : 0) - glory) * Math.min(1, dt * 1.5);
-    limp += ((state === 'DNF' ? 1 : 0) - limp) * Math.min(1, dt * 1.2);
+    vitals.update(state, speed, dt, time);
+    const { pace: v, wobble, weary, glory, limp } = vitals;
     const effort = smooth(0, 12, v);
     const idle = 1 - smooth(0.1, 2, v);
     const beat = (0.45 + 0.17 * v) * (1 - 0.22 * weary) + wobble * 2.2;
@@ -432,8 +360,6 @@ export function buildShark(laneHex: string): AnimalRig {
     pecR.rotation.set(0, -sweep, -trim + flutter + amp * 0.03 * sway);
 
     pose({ dt, time, speed: v, phase, weary, wobble, glory, limp });
-    tint(state, dt);
-    effects.update(state, dt, time);
   };
 
   return { root, height: 2.3, update };

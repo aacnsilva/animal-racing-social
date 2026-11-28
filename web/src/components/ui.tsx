@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react';
+import type { Paged } from '../lib/hooks';
 import { ApiError, login, useSession } from '../lib/api';
 import { friendlyError } from '../lib/errors';
-import { fmtStat, formClass, STAT_KEYS, STAT_LABEL, statPct } from '../lib/format';
+import { fmtStat, formClass, pickOption, PRICE_POLICIES, STAT_KEYS, STAT_LABEL, statPct } from '../lib/format';
 import { laneColor, laneText } from '../lib/track';
-import type { Frame, PodiumTier, ProviderId, Stats } from '../lib/types';
+import type { Frame, PodiumTier, PricePolicy, ProviderId, Stats } from '../lib/types';
 
 export function Lane({ lane, small }: { lane: number; small?: boolean }) {
   return (
@@ -63,17 +64,6 @@ function StatLine({ k, value, compare }: { k: keyof Stats; value: number; compar
   );
 }
 
-export function MiniStats({ stats }: { stats: Stats }) {
-  const keys = STAT_KEYS;
-  return (
-    <span className="minibars" title={keys.map((k) => `${STAT_LABEL[k]} ${fmtStat(k, stats[k])}`).join(' · ')}>
-      {keys.map((k) => (
-        <i key={k} style={{ height: `${Math.max(12, statPct(k, stats[k]) * 100)}%` }} />
-      ))}
-    </span>
-  );
-}
-
 export function Spinner() {
   return <span className="spinner" aria-label="Loading" />;
 }
@@ -86,14 +76,168 @@ export function Loading({ label = 'Loading…' }: { label?: string }) {
   );
 }
 
+export function Notice({
+  tone,
+  code,
+  testId,
+  children,
+}: {
+  tone: string;
+  code?: string | null;
+  testId?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`notice ${tone}`} data-testid={testId}>
+      {children}
+      {code && <span className="code">{code}</span>}
+    </div>
+  );
+}
+
+export function PageHead({
+  eyebrow,
+  title,
+  text,
+  flush,
+  children,
+}: {
+  eyebrow: ReactNode;
+  title: ReactNode;
+  text?: ReactNode;
+  flush?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="page-head" style={flush ? { marginBottom: 0 } : undefined}>
+      <div>
+        <div className="eyebrow">{eyebrow}</div>
+        <h1 className="row">{title}</h1>
+        {text && <p>{text}</p>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export function Panel({
+  title,
+  note,
+  aside,
+  className,
+  h3,
+  children,
+}: {
+  title: ReactNode;
+  note?: ReactNode;
+  aside?: ReactNode;
+  className?: string;
+  h3?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <section className={className ? `card ${className}` : 'card'}>
+      <div className="card-head">
+        {h3 ? <h3>{title}</h3> : <h2>{title}</h2>}
+        {note && <span className="small muted">{note}</span>}
+        {aside}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+export function Tabs<T extends string>({
+  options,
+  value,
+  onChange,
+  label,
+  className,
+}: {
+  options: readonly (readonly [T, ReactNode, string?])[];
+  value: T;
+  onChange: (value: T) => void;
+  label?: string;
+  className?: string;
+}) {
+  return (
+    <div className={className ? `tabs ${className}` : 'tabs'} role={label && 'group'} aria-label={label}>
+      {options.map(([id, text, testId]) => (
+        <button
+          key={id}
+          type="button"
+          className={value === id ? 'active' : ''}
+          aria-pressed={value === id}
+          onClick={() => onChange(id)}
+          data-testid={testId}
+        >
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function StatTile({
+  label,
+  value,
+  note,
+  children,
+}: {
+  label: string;
+  value?: ReactNode;
+  note?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="stat-tile">
+      <div className="label">{label}</div>
+      {value !== undefined && <div className="value">{value}</div>}
+      {note && <div className="tiny muted">{note}</div>}
+      {children}
+    </div>
+  );
+}
+
+export function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+export function PolicySelect({
+  value,
+  onChange,
+  testId,
+}: {
+  value: PricePolicy;
+  onChange: (value: PricePolicy) => void;
+  testId?: string;
+}) {
+  return (
+    <select
+      className="select"
+      data-testid={testId}
+      value={value}
+      onChange={(e) => onChange(pickOption(PRICE_POLICIES, e.target.value, 'NONE'))}
+    >
+      <option value="NONE">Small changes only</option>
+      <option value="BETTER">Better or small drops</option>
+      <option value="ANY">Any price</option>
+    </select>
+  );
+}
+
 export function ErrorNotice({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   if (!error) return null;
-  const code = error instanceof ApiError ? error.code : null;
   return (
     <div className="notice error row wrap">
       <span>
         {friendlyError(error)}
-        {code && <span className="code">{code}</span>}
+        {error instanceof ApiError && error.code && <span className="code">{error.code}</span>}
       </span>
       {onRetry && (
         <button className="btn small" onClick={onRetry}>
@@ -163,6 +307,35 @@ export function ProviderIcon({ provider }: { provider: ProviderId }) {
   );
 }
 
+const PROVIDER_NAMES = [
+  ['google', 'Google'],
+  ['github', 'GitHub'],
+] as const;
+
+export function SignInButtons({
+  small,
+  redirect,
+  label,
+  compact,
+}: {
+  small?: boolean;
+  redirect?: string;
+  label?: (name: string) => string;
+  compact?: boolean;
+}) {
+  return PROVIDER_NAMES.map(([provider, name]) => (
+    <button
+      key={provider}
+      className={small ? 'btn small provider-btn' : 'btn provider-btn'}
+      data-testid={compact ? `login-${provider}` : undefined}
+      onClick={() => login(provider, redirect)}
+    >
+      <ProviderIcon provider={provider} />{' '}
+      {compact ? <span className="hide-sm">{name}</span> : label ? label(name) : name}
+    </button>
+  ));
+}
+
 export function SignInPrompt({ message = 'Sign in to continue.' }: { message?: string }) {
   const session = useSession();
   if (session.status === 'loading') return <Loading />;
@@ -174,12 +347,7 @@ export function SignInPrompt({ message = 'Sign in to continue.' }: { message?: s
         Points only, no real money. Every new racer gets the season grant to play with.
       </p>
       <div className="row">
-        <button className="btn provider-btn" onClick={() => login('google')}>
-          <ProviderIcon provider="google" /> Continue with Google
-        </button>
-        <button className="btn provider-btn" onClick={() => login('github')}>
-          <ProviderIcon provider="github" /> Continue with GitHub
-        </button>
+        <SignInButtons label={(name) => `Continue with ${name}`} />
       </div>
     </div>
   );
@@ -242,6 +410,32 @@ export function Pager({ hasMore, loading, onMore }: { hasMore: boolean; loading:
         {loading ? <Spinner /> : null} Load more
       </button>
     </div>
+  );
+}
+
+export function PagedList<T>({
+  paged,
+  empty,
+  loadingLabel,
+  children,
+}: {
+  paged: Paged<T>;
+  empty: ReactNode;
+  loadingLabel?: string;
+  children: (items: T[]) => ReactNode;
+}) {
+  return (
+    <>
+      {paged.error ? <ErrorNotice error={paged.error} onRetry={paged.reload} /> : null}
+      {paged.loading && !paged.items.length ? (
+        <Loading label={loadingLabel} />
+      ) : paged.items.length ? (
+        children(paged.items)
+      ) : (
+        <Empty>{empty}</Empty>
+      )}
+      <Pager hasMore={paged.hasMore} loading={paged.loading} onMore={paged.loadMore} />
+    </>
   );
 }
 

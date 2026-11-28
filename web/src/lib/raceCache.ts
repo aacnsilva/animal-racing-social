@@ -4,7 +4,7 @@ import type { Race } from './types';
 
 const cache = new Map<string, Promise<Race | null>>();
 
-export function loadRaceInfo(raceId: string): Promise<Race | null> {
+function loadRaceInfo(raceId: string): Promise<Race | null> {
   let entry = cache.get(raceId);
   if (!entry) {
     entry = api<Race>(`/v1/races/${raceId}`).catch(() => {

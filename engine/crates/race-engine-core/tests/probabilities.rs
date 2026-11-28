@@ -116,9 +116,7 @@ fn live_favourites_are_priced_at_their_real_chance_and_leads_count() {
         let venue = support::venue(venue_id);
         for field_seed in 1..=8u8 {
             let field = support::varied_field(species, 8, field_seed);
-            let plan = plan_race(&params, &venue, species, &venue.class, &field).expect("plan");
-            let race =
-                PreparedRace::new(&params, &venue, species, plan.laps, &field).expect("race");
+            let (plan, race) = support::planned_race(&params, &venue, species, &field);
             for race_seed in 0..8u64 {
                 let inputs = support::race_inputs(species, plan.laps, field.clone());
                 let seed = support::seed(u64::from(field_seed) * 100 + race_seed);

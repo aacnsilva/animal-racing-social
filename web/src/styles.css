@@ -321,7 +321,7 @@ h3 {
   background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 99px;
-  padding: 3px 3px 3px 3px;
+  padding: 3px;
 }
 
 .user-menu .who {
@@ -427,7 +427,6 @@ h3 {
     background: var(--bg-2);
     border-bottom: 1px solid var(--line);
     padding: 8px 12px 14px;
-    gap: 2px;
     display: none;
     box-shadow: var(--shadow);
   }
@@ -545,9 +544,6 @@ h3 {
   }
   .user-menu .who > span:not(.avatar):not(.avatar-frame) {
     display: none;
-  }
-  .user-menu .who {
-    padding-right: 0;
   }
   :root {
     --gutter: 12px;
@@ -768,11 +764,6 @@ h3 {
   flex-wrap: wrap;
 }
 
-fieldset.tabs {
-  margin: 0;
-  min-width: 0;
-}
-
 .tabs button,
 .tabs a {
   border: 0;
@@ -980,20 +971,6 @@ fieldset.tabs {
   border-radius: 3px;
 }
 
-.minibars {
-  display: flex;
-  gap: 3px;
-  align-items: flex-end;
-  height: 22px;
-}
-
-.minibars i {
-  width: 6px;
-  border-radius: 2px;
-  background: var(--turf);
-  opacity: 0.85;
-}
-
 .table-wrap {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
@@ -1123,7 +1100,6 @@ table.table {
   flex-direction: column;
   gap: 8px;
   width: min(440px, calc(100vw - 24px));
-  pointer-events: none;
 }
 
 .toast {
@@ -2513,9 +2489,6 @@ table.table {
   .combo.collapsed {
     left: auto;
   }
-  .combo.docked {
-    max-height: none;
-  }
 }
 
 .bet-card {
@@ -2591,6 +2564,10 @@ table.table {
   flex-wrap: wrap;
   padding-top: 7px;
   border-top: 1px dashed var(--line-2);
+}
+
+.cashout .notice {
+  width: 100%;
 }
 
 .cashout .value {
@@ -3065,68 +3042,6 @@ button.notif {
   .show-sm {
     display: inline;
   }
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-
-.signin {
-  display: flex;
-  gap: 6px;
-}
-
-.provider-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.provider-btn svg {
-  width: 15px;
-  height: 15px;
-}
-
-.pager {
-  display: flex;
-  justify-content: center;
-  padding: 14px;
-}
-
-.ticker-mini {
-  font-size: 0.78rem;
-  color: var(--muted);
-}
-
-.pill-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-details.json summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 0.8rem;
-}
-
-details.json pre {
-  font-family: var(--mono);
-  font-size: 0.72rem;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px;
-  overflow: auto;
-  max-height: 240px;
-}
-
-@media (max-width: 640px) {
   .hud {
     padding: 8px;
   }
@@ -3162,6 +3077,60 @@ details.json pre {
   .replay-bar .speed button:nth-child(n + 3) {
     display: none;
   }
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.signin {
+  display: flex;
+  gap: 6px;
+}
+
+.provider-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.provider-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.pager {
+  display: flex;
+  justify-content: center;
+  padding: 14px;
+}
+
+.pill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+details.json summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+details.json pre {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+  overflow: auto;
+  max-height: 240px;
 }
 
 .tier-gold {

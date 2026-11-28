@@ -1,76 +1,6 @@
 import * as THREE from 'three';
-import { loft, mergeGroups, mirrorX, Skeleton, type LoftOptions, type Ring, type Vec3, type Weights } from '../kit';
-
-export type NamedWeights = string | Record<string, number>;
-export type NamedRing = Omit<Ring, 'w'> & { w?: NamedWeights };
-export type NamedLoftOptions = Omit<LoftOptions, 'weights'> & { weights?: NamedWeights };
-
-const ease = (a: number, b: number, x: number) => {
-  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-};
-
-export class AquaticBuilder {
-  readonly skeleton = new Skeleton();
-  readonly skin: THREE.BufferGeometry[] = [];
-  readonly gear: THREE.BufferGeometry[] = [];
-  readonly rider: THREE.BufferGeometry[] = [];
-  private readonly names = new Map<string, number>();
-  private readonly swaps = new Map<number, number>();
-
-  index(name: string): number {
-    const index = this.names.get(name);
-    if (index === undefined) throw new Error(`Unknown bone ${name}`);
-    return index;
-  }
-
-  bone(name: string): THREE.Bone {
-    return this.skeleton.bones[this.index(name)];
-  }
-
-  rest(name: string): THREE.Vector3 {
-    return this.skeleton.rest[this.index(name)];
-  }
-
-  addBone(name: string, parent: string, position: Vec3): THREE.Bone {
-    const index = this.skeleton.add(parent ? this.index(parent) : -1, position);
-    this.names.set(name, index);
-    return this.skeleton.bones[index];
-  }
-
-  pair(left: string, right: string): void {
-    this.swaps.set(this.index(left), this.index(right));
-    this.swaps.set(this.index(right), this.index(left));
-  }
-
-  resolve(weights: NamedWeights | undefined): Weights | undefined {
-    if (weights === undefined) return undefined;
-    if (typeof weights === 'string') return this.index(weights);
-    const out: Record<number, number> = {};
-    for (const key of Object.keys(weights)) out[this.index(key)] = weights[key];
-    return out;
-  }
-
-  loft(rings: NamedRing[], options: NamedLoftOptions = {}): THREE.BufferGeometry {
-    return loft(
-      rings.map((ring) => ({ ...ring, w: this.resolve(ring.w) })),
-      { ...options, weights: this.resolve(options.weights) },
-    );
-  }
-
-  mirror(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
-    return mirrorX(geometry, (index) => this.swaps.get(index) ?? index);
-  }
-
-  both(list: THREE.BufferGeometry[], geometry: THREE.BufferGeometry): void {
-    list.push(geometry, this.mirror(geometry));
-  }
-
-  build(materials: THREE.Material[]): THREE.SkinnedMesh {
-    const geometry = mergeGroups([this.skin, this.gear, this.rider]);
-    return this.skeleton.skin(geometry, materials);
-  }
-}
+import type { Vec3 } from '../kit';
+import { smooth, type NamedLoftOptions, type NamedRing, type NamedWeights, type RigBuilder } from './rig';
 
 export function chainWeights(first: string, joints: [number, string][], t: number, soft = 1): Record<string, number> {
   const out: Record<string, number> = {};
@@ -81,7 +11,7 @@ export function chainWeights(first: string, joints: [number, string][], t: numbe
     const before = k > 0 ? at - joints[k - 1][0] : k + 1 < joints.length ? joints[k + 1][0] - at : 1;
     const after = k + 1 < joints.length ? joints[k + 1][0] - at : before;
     const half = Math.max(1e-4, 0.5 * soft * Math.min(before, after));
-    const passed = ease(at - half, at + half, t);
+    const passed = smooth(at - half, at + half, t);
     const weight = carried * (1 - passed);
     if (weight > 1e-4) out[name] = weight;
     carried *= passed;
@@ -124,6 +54,11 @@ export class Profile {
     };
   }
 
+  top(z: number): number {
+    const s = this.at(z);
+    return s.y + s.ry;
+  }
+
   point(z: number, angle: number, inflate = 0): Vec3 {
     const s = this.at(z);
     const sin = Math.sin(angle);
@@ -139,7 +74,7 @@ export class Profile {
 export type FoilStation = { p: Vec3; chord: number; thick: number; w?: NamedWeights; c?: THREE.ColorRepresentation };
 
 export function foil(
-  builder: AquaticBuilder,
+  builder: RigBuilder,
   stations: FoilStation[],
   options: NamedLoftOptions = {},
 ): THREE.BufferGeometry {
@@ -165,80 +100,6 @@ export function revise(
     color.setXYZ(i, c.r, c.g, c.b);
   }
   return geometry;
-}
-
-export type SkinOptions = {
-  map: THREE.Texture;
-  scale: number;
-  bump?: THREE.Texture;
-  bumpScale?: number;
-  bumpStrength?: number;
-};
-
-export function aquaticSkin(material: THREE.MeshStandardMaterial, options: SkinOptions): void {
-  const uniforms = {
-    uAqMap: { value: options.map },
-    uAqScale: { value: options.scale },
-    uAqBump: { value: options.bump ?? options.map },
-    uAqBumpScale: { value: options.bumpScale ?? options.scale },
-    uAqBumpStrength: { value: options.bump ? (options.bumpStrength ?? 0.01) : 0 },
-  };
-  material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, uniforms);
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        '#include <common>\nattribute float detail;\nvarying vec3 vAqPosition;\nvarying vec3 vAqNormal;\nvarying float vAqDetail;',
-      )
-      .replace(
-        '#include <begin_vertex>',
-        '#include <begin_vertex>\nvAqPosition = position;\nvAqNormal = normal;\nvAqDetail = detail;',
-      );
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        [
-          '#include <common>',
-          'uniform sampler2D uAqMap;',
-          'uniform sampler2D uAqBump;',
-          'uniform float uAqScale;',
-          'uniform float uAqBumpScale;',
-          'uniform float uAqBumpStrength;',
-          'varying vec3 vAqPosition;',
-          'varying vec3 vAqNormal;',
-          'varying float vAqDetail;',
-        ].join('\n'),
-      )
-      .replace(
-        '#include <color_fragment>',
-        [
-          '#include <color_fragment>',
-          'vec3 aqWeight = pow(abs(normalize(vAqNormal)), vec3(4.0));',
-          'aqWeight /= aqWeight.x + aqWeight.y + aqWeight.z;',
-          'vec3 aqP = vAqPosition * uAqScale;',
-          'vec3 aqColor = texture2D(uAqMap, aqP.zy).rgb * aqWeight.x + texture2D(uAqMap, aqP.zx).rgb * aqWeight.y + texture2D(uAqMap, aqP.xy).rgb * aqWeight.z;',
-          'diffuseColor.rgb *= mix(vec3(1.0), aqColor, clamp(vAqDetail, 0.0, 1.0));',
-        ].join('\n'),
-      )
-      .replace(
-        '#include <normal_fragment_maps>',
-        [
-          '#include <normal_fragment_maps>',
-          'if (uAqBumpStrength > 0.0) {',
-          'vec3 aqB = vAqPosition * uAqBumpScale;',
-          'float aqH = (texture2D(uAqBump, aqB.zy).r * aqWeight.x + texture2D(uAqBump, aqB.zx).r * aqWeight.y + texture2D(uAqBump, aqB.xy).r * aqWeight.z) * uAqBumpStrength * clamp(vAqDetail, 0.0, 1.0);',
-          'vec3 aqSx = dFdx(-vViewPosition);',
-          'vec3 aqSy = dFdy(-vViewPosition);',
-          'vec3 aqR1 = cross(aqSy, normal);',
-          'vec3 aqR2 = cross(normal, aqSx);',
-          'float aqDet = dot(aqSx, aqR1) * faceDirection;',
-          'vec3 aqGrad = sign(aqDet) * (dFdx(aqH) * aqR1 + dFdy(aqH) * aqR2);',
-          'normal = normalize(abs(aqDet) * normal - aqGrad);',
-          '}',
-        ].join('\n'),
-      );
-  };
-  material.customProgramCacheKey = () => 'aquatic-skin';
 }
 
 export function quatAbout(out: THREE.Quaternion, x: number, y: number, z: number, angle: number): THREE.Quaternion {

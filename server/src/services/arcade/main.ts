@@ -70,12 +70,8 @@ export async function start(): Promise<void> {
   }, BROADCAST_MS);
   const heartbeat = setInterval(() => {
     for (const ws of wss.clients) {
-      if (!alive.has(ws)) {
-        ws.terminate();
-        continue;
-      }
-      alive.delete(ws);
-      ws.ping();
+      if (alive.delete(ws)) ws.ping();
+      else ws.terminate();
     }
   }, 20_000);
 

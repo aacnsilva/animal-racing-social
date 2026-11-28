@@ -1,12 +1,11 @@
 import { settings } from '../../lib/config.ts';
-import { one, tx, type Queryable } from '../../lib/db.ts';
+import { one, tx, type Client, type Queryable } from '../../lib/db.ts';
 import { ApiError } from '../../lib/http.ts';
 import { entrantKey } from '../../lib/ids.ts';
 import { walletApi } from '../../lib/internal.ts';
-import { payload, runConsumer, Topics } from '../../lib/kafka.ts';
+import { payload, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
-import { getJson } from '../../lib/redis.ts';
 import { instruments } from '../../lib/instruments.ts';
 import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { activeSpan, gauge } from '../../lib/telemetry.ts';
@@ -15,17 +14,18 @@ import { decidePrice, type PricePolicy } from '../../domain/acceptance.ts';
 import { combinedPrice, harvilleProbability, priceFromProbability } from '../../domain/pricing.ts';
 import { cashOutValue, loadLegs, type LegRow } from '../../read/cashout.ts';
 import { readPrice } from '../../read/prices.ts';
+import { liveTick } from '../../read/races.ts';
+
+type BetEvent = 'betRejected' | 'betAccepted' | 'cashOutRejected' | 'betCashedOut';
+
+const publish = <C extends BetEvent>(client: Client, kind: C, value: PayloadOf<C>) =>
+  enqueue(client, 'betting', Topics.betEvents, value.userId, payload<BetEvent>(kind, value));
 
 type Rejection = 'PRICE_CHANGED' | 'MARKET_SUSPENDED' | 'MARKET_CLOSED' | 'INSUFFICIENT_FUNDS';
 
 async function waitUntil(epochMs: number): Promise<void> {
   const delay = epochMs - Date.now();
   if (delay > 0) await sleep(Math.min(delay, 15_000));
-}
-
-async function currentTick(runtime: Runtime, raceId: string): Promise<number | null> {
-  const state = await getJson<{ tick: number; status: string }>(runtime.redis, `race:${raceId}:state`);
-  return state?.status === 'LIVE' ? state.tick : null;
 }
 
 async function legDecision(
@@ -72,7 +72,7 @@ async function legDecision(
   return {
     ok: true,
     lockedPrice: decision.lockedPrice,
-    tick: market.race_status === 'LIVE' ? await currentTick(runtime, leg.race_id) : null,
+    tick: market.race_status === 'LIVE' ? await liveTick(runtime.redis, leg.race_id) : null,
   };
 }
 
@@ -85,37 +85,30 @@ function recordDecision(facts: BetFacts, outcome: 'accepted' | 'rejected', reaso
   activeSpan()?.setAttributes({ 'ars.bet_outcome': outcome, 'ars.reject_reason': reason });
 }
 
-async function reject(
-  runtime: Runtime,
-  userId: string,
-  betId: string,
-  reason: Rejection,
-  facts?: BetFacts,
-): Promise<void> {
-  if (facts) recordDecision(facts, 'rejected', reason);
-  await tx(runtime.pool, async (client) => {
-    const updated = await client.query(
-      `UPDATE betting.bets SET status = 'REJECTED', reject_reason = $3 WHERE user_id = $1 AND bet_id = $2 AND status = 'PENDING'`,
-      [userId, betId, reason],
-    );
-    if (updated.rowCount === 0) return;
-    await enqueue(client, 'betting', Topics.betEvents, userId, payload('betRejected', { betId, userId, reason }));
-  });
-  log.info('bet rejected', { betId, reason });
-}
-
 export async function processBet(runtime: Runtime, userId: string, betId: string, acceptAtMs: number): Promise<void> {
   const bet = await one(runtime.pool, 'SELECT * FROM betting.bets WHERE user_id = $1 AND bet_id = $2', [userId, betId]);
   if (!bet || bet.status !== 'PENDING') return;
   const facts: BetFacts = { betType: bet.type, phase: acceptAtMs > 0 ? 'live' : 'pre', requestedAt: bet.requested_at };
   activeSpan()?.setAttributes({ 'ars.bet_type': bet.type, 'ars.phase': facts.phase });
+  const reject = async (reason: Rejection) => {
+    recordDecision(facts, 'rejected', reason);
+    await tx(runtime.pool, async (client) => {
+      const updated = await client.query(
+        `UPDATE betting.bets SET status = 'REJECTED', reject_reason = $3 WHERE user_id = $1 AND bet_id = $2 AND status = 'PENDING'`,
+        [userId, betId, reason],
+      );
+      if (updated.rowCount === 0) return;
+      await publish(client, 'betRejected', { betId, userId, reason });
+    });
+    log.info('bet rejected', { betId, reason });
+  };
   await waitUntil(acceptAtMs);
   let legs = await loadLegs(runtime.pool, userId, betId);
   if (legs.some((leg) => leg.locked_price === null)) {
     const decisions: { leg: LegRow; lockedPrice: number; tick: number | null }[] = [];
     for (const leg of legs) {
       const decision = await legDecision(runtime, runtime.pool, leg, bet.requested_at, bet.accept_price_changes);
-      if (!decision.ok) return reject(runtime, userId, betId, decision.reason, facts);
+      if (!decision.ok) return reject(decision.reason);
       decisions.push({ leg, lockedPrice: decision.lockedPrice, tick: decision.tick });
     }
     await tx(runtime.pool, async (client) => {
@@ -131,8 +124,7 @@ export async function processBet(runtime: Runtime, userId: string, betId: string
   try {
     await walletApi.debit(userId, bet.season_id, betId, Number(bet.stake));
   } catch (error) {
-    if (error instanceof ApiError && error.code === 'INSUFFICIENT_FUNDS')
-      return reject(runtime, userId, betId, 'INSUFFICIENT_FUNDS', facts);
+    if (error instanceof ApiError && error.code === 'INSUFFICIENT_FUNDS') return reject('INSUFFICIENT_FUNDS');
     throw error;
   }
   const lockedPrice = combinedPrice(legs.map((leg) => leg.locked_price ?? leg.accepted_price));
@@ -143,57 +135,25 @@ export async function processBet(runtime: Runtime, userId: string, betId: string
     );
     if (updated.rowCount === 0) return;
     const first = legs[0];
-    await enqueue(
-      client,
-      'betting',
-      Topics.betEvents,
+    await publish(client, 'betAccepted', {
+      betId,
       userId,
-      payload('betAccepted', {
-        betId,
-        userId,
-        marketId: first.market_id,
-        raceId: first.race_id,
-        selection: {
-          entrantId: first.entrant_id === null ? undefined : entrantKey(first.entrant_id),
-          order: (first.tricast_order ?? []).map(entrantKey),
-        },
-        stake: String(bet.stake),
-        lockedPrice,
-        betType: bet.type,
-        raceIds: legs.map((leg) => leg.race_id),
-        seasonId: bet.season_id,
-      }),
-    );
+      marketId: first.market_id,
+      raceId: first.race_id,
+      selection: {
+        entrantId: first.entrant_id === null ? undefined : entrantKey(first.entrant_id),
+        order: (first.tricast_order ?? []).map(entrantKey),
+      },
+      stake: String(bet.stake),
+      lockedPrice,
+      betType: bet.type,
+      raceIds: legs.map((leg) => leg.race_id),
+      seasonId: bet.season_id,
+    });
   });
   recordDecision(facts, 'accepted', 'none');
   instruments.pointsStaked().add(Number(bet.stake), { bet_type: facts.betType, phase: facts.phase });
   log.info('bet accepted', { betId, lockedPrice });
-}
-
-async function rejectCashout(
-  runtime: Runtime,
-  userId: string,
-  betId: string,
-  cashoutId: string,
-  reason: string,
-  phase: 'pre' | 'live' = 'pre',
-): Promise<void> {
-  instruments.cashouts().add(1, { phase, outcome: 'rejected', reason });
-  await tx(runtime.pool, async (client) => {
-    const updated = await client.query(
-      `UPDATE betting.cashouts SET status = 'REJECTED', reject_reason = $3, decided_at = now() WHERE user_id = $1 AND cashout_id = $2 AND status = 'PENDING'`,
-      [userId, cashoutId, reason],
-    );
-    if (updated.rowCount === 0) return;
-    await enqueue(
-      client,
-      'betting',
-      Topics.betEvents,
-      userId,
-      payload('cashOutRejected', { betId, userId, reason, cashoutId }),
-    );
-  });
-  log.info('cash-out rejected', { betId, reason });
 }
 
 export async function processCashout(
@@ -211,22 +171,24 @@ export async function processCashout(
   await waitUntil(acceptAtMs);
   const phase = acceptAtMs > 0 ? 'live' : 'pre';
   activeSpan()?.setAttributes({ 'ars.flow': 'cashout', 'ars.phase': phase });
+  const reject = async (reason: string) => {
+    instruments.cashouts().add(1, { phase, outcome: 'rejected', reason });
+    await tx(runtime.pool, async (client) => {
+      const updated = await client.query(
+        `UPDATE betting.cashouts SET status = 'REJECTED', reject_reason = $3, decided_at = now() WHERE user_id = $1 AND cashout_id = $2 AND status = 'PENDING'`,
+        [userId, cashoutId, reason],
+      );
+      if (updated.rowCount === 0) return;
+      await publish(client, 'cashOutRejected', { betId, userId, reason, cashoutId });
+    });
+    log.info('cash-out rejected', { betId, reason });
+  };
   const bet = await one(runtime.pool, 'SELECT * FROM betting.bets WHERE user_id = $1 AND bet_id = $2', [userId, betId]);
-  if (!bet || bet.status !== 'ACCEPTED')
-    return rejectCashout(runtime, userId, betId, cashoutId, 'ALREADY_SETTLED', phase);
+  if (!bet || bet.status !== 'ACCEPTED') return reject('ALREADY_SETTLED');
   const legs = await loadLegs(runtime.pool, userId, betId);
   const value = await cashOutValue(runtime.redis, runtime.pool, Number(bet.stake), legs);
-  if (!value.ok)
-    return rejectCashout(
-      runtime,
-      userId,
-      betId,
-      cashoutId,
-      value.reason === 'MARKET_SUSPENDED' ? 'MARKET_SUSPENDED' : 'ALREADY_SETTLED',
-      phase,
-    );
-  if (value.amount < Number(cashout.min_amount))
-    return rejectCashout(runtime, userId, betId, cashoutId, 'BELOW_MIN', phase);
+  if (!value.ok) return reject(value.reason === 'MARKET_SUSPENDED' ? 'MARKET_SUSPENDED' : 'ALREADY_SETTLED');
+  if (value.amount < Number(cashout.min_amount)) return reject('BELOW_MIN');
   const accepted = await tx(runtime.pool, async (client) => {
     const updated = await client.query(
       `UPDATE betting.bets SET status = 'CASHED_OUT', cashout_amount = $3, settled_at = now() WHERE user_id = $1 AND bet_id = $2 AND status = 'ACCEPTED'`,
@@ -237,23 +199,17 @@ export async function processCashout(
       `UPDATE betting.cashouts SET status = 'ACCEPTED', final_amount = $3, decided_at = now() WHERE user_id = $1 AND cashout_id = $2`,
       [userId, cashoutId, value.amount],
     );
-    await enqueue(
-      client,
-      'betting',
-      Topics.betEvents,
+    await publish(client, 'betCashedOut', {
+      betId,
       userId,
-      payload('betCashedOut', {
-        betId,
-        userId,
-        amount: String(value.amount),
-        tick: value.tick ?? undefined,
-        stake: String(bet.stake),
-        seasonId: bet.season_id,
-      }),
-    );
+      amount: String(value.amount),
+      tick: value.tick ?? undefined,
+      stake: String(bet.stake),
+      seasonId: bet.season_id,
+    });
     return true;
   });
-  if (!accepted) return rejectCashout(runtime, userId, betId, cashoutId, 'ALREADY_SETTLED', phase);
+  if (!accepted) return reject('ALREADY_SETTLED');
   instruments.cashouts().add(1, { phase, outcome: 'accepted', reason: 'none' });
   instruments.pointsReturned().add(value.amount, { bet_type: bet.type, kind: 'cashout' });
   log.info('cash-out accepted', { betId, amount: value.amount });
@@ -267,29 +223,12 @@ export async function start(): Promise<void> {
     );
     return [{ value: Number(rows[0].age) }];
   });
-  runtime.consumers.push(
-    await runConsumer({
-      kafka: runtime.kafka,
-      groupId: 'bet-worker',
-      topics: [Topics.betCommands],
-      pool: runtime.pool,
-      concurrency: 6,
-      handler: async (envelope) => {
-        const event = envelope.payload;
-        if (event?.$case === 'betRequested') {
-          await processBet(runtime, event.value.userId, event.value.betId, Number(event.value.acceptAtMs));
-        } else if (event?.$case === 'comboRequested') {
-          await processBet(runtime, event.value.userId, event.value.betId, Number(event.value.acceptAtMs));
-        } else if (event?.$case === 'cashOutRequested') {
-          await processCashout(
-            runtime,
-            event.value.userId,
-            event.value.betId,
-            event.value.cashoutId,
-            Number(event.value.acceptAtMs),
-          );
-        }
-      },
-    }),
-  );
+  const bet = (requested: { userId: string; betId: string; acceptAtMs: string }) =>
+    processBet(runtime, requested.userId, requested.betId, Number(requested.acceptAtMs));
+  await runtime.consume('bet-worker', [Topics.betCommands], {
+    betRequested: bet,
+    comboRequested: bet,
+    cashOutRequested: (requested) =>
+      processCashout(runtime, requested.userId, requested.betId, requested.cashoutId, Number(requested.acceptAtMs)),
+  });
 }

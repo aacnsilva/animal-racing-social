@@ -1,5 +1,5 @@
 import { ElevationProfile, TrackLegend, TrackMap } from '../components/charts';
-import { Empty, ErrorNotice, Loading, Pager } from '../components/ui';
+import { ErrorNotice, Loading, PagedList, PageHead, Panel } from '../components/ui';
 import { api, qs } from '../lib/api';
 import { CLASS_LABEL, fmtDateTime, SPECIES_ICON, titleCase } from '../lib/format';
 import { useAsync, useNow, usePaged } from '../lib/hooks';
@@ -27,17 +27,12 @@ export function VenuesPage() {
   const classes = ['SPRINT', 'STANDARD', 'ENDURANCE'] as const;
   return (
     <div className="stack" style={{ gap: 22 }}>
-      <div className="page-head" style={{ marginBottom: 0 }}>
-        <div>
-          <div className="eyebrow">Tracks</div>
-          <h1>Venues</h1>
-          <p>
-            Eighteen fixed, versioned venues, six per race class: terrain tracks for horses and giraffes, swimming
-            pools, aquariums and open-sea courses for sharks and octopuses. The 3D viewer builds each track from the
-            same segments the engine simulates.
-          </p>
-        </div>
-      </div>
+      <PageHead
+        flush
+        eyebrow="Tracks"
+        title="Venues"
+        text="Eighteen fixed, versioned venues, six per race class: terrain tracks for horses and giraffes, swimming pools, aquariums and open-sea courses for sharks and octopuses. The 3D viewer builds each track from the same segments the engine simulates."
+      />
       {classes.map((raceClass) => {
         const list = venues.data!.filter((venue) => venue.class === raceClass);
         if (!list.length) return null;
@@ -88,14 +83,16 @@ export function VenuePage({ id }: { id: string }) {
   const v = venue.data;
   return (
     <div className="stack" style={{ gap: 16 }}>
-      <div className="page-head" style={{ marginBottom: 0 }}>
-        <div>
-          <div className="eyebrow">
+      <PageHead
+        flush
+        eyebrow={
+          <>
             <Link to="/venues">Venues</Link> · {CLASS_LABEL[v.class]} · version {v.version}
-          </div>
-          <h1>{v.name}</h1>
-          <p>{v.description}</p>
-        </div>
+          </>
+        }
+        title={v.name}
+        text={v.description}
+      >
         <div className="row wrap">
           <span className="chip">{titleCase(v.habitat)}</span>
           <span className="chip">{titleCase(v.surface)}</span>
@@ -105,7 +102,7 @@ export function VenuePage({ id }: { id: string }) {
           </span>
           <span className="chip">{v.lanes} lanes</span>
         </div>
-      </div>
+      </PageHead>
       <div className="grid-2 venue-layout">
         <section className="card stack">
           <div className="card-head" style={{ marginBottom: 0 }}>
@@ -117,10 +114,7 @@ export function VenuePage({ id }: { id: string }) {
           <h3>Elevation</h3>
           <ElevationProfile venue={v} />
         </section>
-        <section className="card">
-          <div className="card-head">
-            <h2>Segments</h2>
-          </div>
+        <Panel title="Segments">
           <div className="table-wrap">
             <table className="table">
               <thead>
@@ -157,24 +151,21 @@ export function VenuePage({ id }: { id: string }) {
               </tbody>
             </table>
           </div>
-        </section>
+        </Panel>
       </div>
       <section>
         <div className="section-title">
           <h2>Recent races here</h2>
         </div>
-        {history.loading && !history.items.length ? (
-          <Loading />
-        ) : history.items.length === 0 ? (
-          <Empty>No finished races at {v.name} yet.</Empty>
-        ) : (
-          <div className="race-list">
-            {history.items.map((race) => (
-              <RaceRow key={race.id} race={race} now={now} />
-            ))}
-          </div>
-        )}
-        <Pager hasMore={history.hasMore} loading={history.loading} onMore={history.loadMore} />
+        <PagedList paged={history} empty={`No finished races at ${v.name} yet.`}>
+          {(races) => (
+            <div className="race-list">
+              {races.map((race) => (
+                <RaceRow key={race.id} race={race} now={now} />
+              ))}
+            </div>
+          )}
+        </PagedList>
         <div className="tiny muted" style={{ marginTop: 8 }}>
           {v.habitat === 'AQUATIC'
             ? `${SPECIES_ICON.SHARK} and ${SPECIES_ICON.OCTOPUS} share aquatic venues`

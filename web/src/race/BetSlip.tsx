@@ -1,11 +1,12 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
-import { Lane, ProviderIcon } from '../components/ui';
-import { api, ApiError, login, useSession } from '../lib/api';
+import { Field, Lane, Notice, PolicySelect, SignInButtons } from '../components/ui';
+import { api, useSession } from '../lib/api';
 import { onBet, refreshWallet, toast, walletStore, watchBet } from '../lib/app';
 import { addComboLeg } from '../lib/combo';
 import { uuid } from '../lib/crypto';
-import { friendlyCode, friendlyError } from '../lib/errors';
-import { fmtPoints, fmtPrice, fmtTime, marketLabel, pickOption, PRICE_POLICIES } from '../lib/format';
+import { betOutcome, blockedOutcome, outcomeTone, type Outcome } from '../lib/bets';
+import { errorCode, friendlyError } from '../lib/errors';
+import { fmtPoints, fmtPrice, fmtTime, marketLabel } from '../lib/format';
 import { useStore } from '../lib/hooks';
 import type { Bet, BetSelection, Market, MarketType, PricePolicy, Race } from '../lib/types';
 
@@ -19,42 +20,6 @@ export type SlipSelection = {
   price: number;
   priceVersion: number;
 };
-
-type SlipStatus = {
-  kind: 'placing' | 'pending' | 'accepted' | 'rejected' | 'error';
-  message: string;
-  code?: string;
-  betId?: string;
-};
-
-function statusFromBet(bet: Bet): SlipStatus {
-  if (bet.status === 'PENDING')
-    return { kind: 'pending', betId: bet.id, message: 'Bet PENDING · waiting for confirmation…' };
-  if (bet.status === 'REJECTED')
-    return {
-      kind: 'rejected',
-      betId: bet.id,
-      code: bet.rejectReason ?? undefined,
-      message: `Bet REJECTED · ${friendlyCode(bet.rejectReason)}`,
-    };
-  const price = bet.lockedPrice ?? bet.legs[0]?.lockedPrice ?? bet.legs[0]?.acceptedPrice ?? 0;
-  if (bet.status === 'WON')
-    return { kind: 'accepted', betId: bet.id, message: `Bet WON · paid ${fmtPoints(bet.payout)} pts` };
-  if (bet.status === 'LOST')
-    return { kind: 'rejected', betId: bet.id, message: `Bet LOST · ${fmtPoints(bet.stake)} pts at ${fmtPrice(price)}` };
-  if (bet.status === 'VOID') return { kind: 'pending', betId: bet.id, message: 'Bet VOID · stake refunded' };
-  if (bet.status === 'CASHED_OUT')
-    return {
-      kind: 'accepted',
-      betId: bet.id,
-      message: `Bet CASHED_OUT · ${fmtPoints(bet.cashOutAmount ?? bet.payout)} pts returned`,
-    };
-  return {
-    kind: 'accepted',
-    betId: bet.id,
-    message: `Bet ${bet.status} · ${fmtPoints(bet.stake)} pts at ${fmtPrice(price)} · returns ${fmtPoints(Math.floor(bet.stake * price))} pts`,
-  };
-}
 
 const QUICK = [10, 50, 100, 500];
 const SUCCESS_HOLD_MS = 1600;
@@ -90,7 +55,7 @@ export function BetSlip({
   const wallet = useStore(walletStore);
   const [stake, setStake] = useState('');
   const [policy, setPolicy] = useState<PricePolicy>('NONE');
-  const [status, setStatus] = useState<SlipStatus | null>(null);
+  const [status, setStatus] = useState<Outcome | null>(null);
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const stopWatch = useRef<(() => void) | null>(null);
   const slipKey = `${slip.marketId}:${'order' in slip.selection ? slip.selection.order.join('>') : slip.selection.entrantId}`;
@@ -127,7 +92,7 @@ export function BetSlip({
     () =>
       onBet((bet) => {
         if (bet.id !== watchedId) return;
-        setStatus(statusFromBet(bet));
+        setStatus(betOutcome(bet, 'Bet', 'pending'));
         if (bet.status !== 'PENDING') refreshWallet();
       }),
     [watchedId],
@@ -184,14 +149,8 @@ export function BetSlip({
   const authed = session.status === 'authed';
 
   const place = async () => {
-    if (!authed) {
-      setStatus({ kind: 'error', code: 'SIGN_IN_REQUIRED', message: friendlyCode('SIGN_IN_REQUIRED') });
-      return;
-    }
-    if (!stakeValid) {
-      setStatus({ kind: 'error', code: 'STAKE_OUT_OF_RANGE', message: friendlyCode('STAKE_OUT_OF_RANGE') });
-      return;
-    }
+    const blocked = blockedOutcome(authed, stakeValid);
+    if (blocked) return setStatus(blocked);
     const key = pendingKey ?? uuid();
     setPendingKey(key);
     setStatus({ kind: 'placing', message: 'Placing bet…' });
@@ -209,13 +168,13 @@ export function BetSlip({
       });
       setPendingKey(null);
       onPlaced(bet);
-      setStatus(statusFromBet(bet));
+      setStatus(betOutcome(bet, 'Bet', 'pending'));
       if (bet.status === 'PENDING') {
         stopWatch.current?.();
         stopWatch.current = watchBet(bet.id, (b) => b.status !== 'PENDING');
       } else refreshWallet();
     } catch (error) {
-      const code = error instanceof ApiError ? error.code : 'UNKNOWN';
+      const code = errorCode(error);
       if (code !== 'NETWORK_ERROR') setPendingKey(null);
       setStatus({ kind: 'error', code, message: friendlyError(error) });
     }
@@ -225,7 +184,6 @@ export function BetSlip({
     const result = addComboLeg({
       raceId: race.id,
       raceLabel: `${fmtTime(race.startAt)} ${race.venueName}`,
-      raceStartAt: race.startAt,
       marketId: slip.marketId,
       marketType: slip.marketType,
       marketParams: slip.marketParams,
@@ -244,13 +202,6 @@ export function BetSlip({
       2500,
     );
   };
-
-  const tone =
-    status?.kind === 'accepted'
-      ? 'success'
-      : status?.kind === 'error' || status?.kind === 'rejected'
-        ? 'error'
-        : 'info';
 
   return (
     <section
@@ -296,8 +247,7 @@ export function BetSlip({
       )}
       {marketOpen && !bettingOpen && <div className="notice warn small">Betting is closed for this race.</div>}
       <div className="stake-row">
-        <label className="field">
-          <span>Stake (pts)</span>
+        <Field label="Stake (pts)">
           <input
             className="input num"
             data-testid="stake-input"
@@ -309,20 +259,10 @@ export function BetSlip({
               if (e.key === 'Enter') void place();
             }}
           />
-        </label>
-        <label className="field">
-          <span>If price changes</span>
-          <select
-            className="select"
-            data-testid="accept-changes-select"
-            value={policy}
-            onChange={(e) => setPolicy(pickOption(PRICE_POLICIES, e.target.value, 'NONE'))}
-          >
-            <option value="NONE">Small changes only</option>
-            <option value="BETTER">Better or small drops</option>
-            <option value="ANY">Any price</option>
-          </select>
-        </label>
+        </Field>
+        <Field label="If price changes">
+          <PolicySelect value={policy} onChange={setPolicy} testId="accept-changes-select" />
+        </Field>
       </div>
       <div className="quick-stakes">
         {QUICK.map((amount) => (
@@ -340,51 +280,34 @@ export function BetSlip({
         <span>Potential return</span>
         <b>{stakeValid ? `${fmtPoints(Math.floor(stakeNumber * price))} pts` : '—'}</b>
       </div>
-      {authed ? (
+      <div className="row">
+        <button
+          className="btn primary"
+          style={{ flex: 1 }}
+          data-testid="place-bet"
+          onClick={() => void place()}
+          disabled={status?.kind === 'placing'}
+        >
+          Place bet
+        </button>
+        <button
+          className="btn"
+          data-testid="add-to-combo"
+          onClick={addToCombo}
+          title="Add this selection to a multi-race combo"
+        >
+          + Combo
+        </button>
+      </div>
+      {!authed && (
         <div className="row">
-          <button
-            className="btn primary"
-            style={{ flex: 1 }}
-            data-testid="place-bet"
-            onClick={() => void place()}
-            disabled={status?.kind === 'placing'}
-          >
-            Place bet
-          </button>
-          <button
-            className="btn"
-            data-testid="add-to-combo"
-            onClick={addToCombo}
-            title="Add this selection to a multi-race combo"
-          >
-            + Combo
-          </button>
-        </div>
-      ) : (
-        <div className="stack" style={{ gap: 8 }}>
-          <div className="row">
-            <button className="btn primary" style={{ flex: 1 }} data-testid="place-bet" onClick={() => void place()}>
-              Place bet
-            </button>
-            <button className="btn" data-testid="add-to-combo" onClick={addToCombo}>
-              + Combo
-            </button>
-          </div>
-          <div className="row">
-            <button className="btn small provider-btn" onClick={() => login('google')}>
-              <ProviderIcon provider="google" /> Sign in
-            </button>
-            <button className="btn small provider-btn" onClick={() => login('github')}>
-              <ProviderIcon provider="github" /> Sign in
-            </button>
-          </div>
+          <SignInButtons small label={() => 'Sign in'} />
         </div>
       )}
       {status && (
-        <div className={`notice ${tone}`} data-testid="bet-slip-message">
+        <Notice tone={outcomeTone(status.kind)} code={status.code} testId="bet-slip-message">
           {status.message}
-          {status.code && <span className="code">{status.code}</span>}
-        </div>
+        </Notice>
       )}
       <div className="tiny muted">Fictional points only. No real money, ever.</div>
     </section>

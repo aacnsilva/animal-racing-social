@@ -51,26 +51,23 @@ async function token(provider: 'google' | 'github', code: string, redirectUri: s
   });
 }
 
+async function signIn(provider: 'google' | 'github', profilePath: string): Promise<Record<string, unknown>> {
+  const redirectUri = `http://localhost:8080/v1/auth/${provider}/callback`;
+  const exchanged: { access_token: string } = await (
+    await token(provider, await authorize(provider, redirectUri), redirectUri)
+  ).json();
+  const headers = { authorization: `Bearer ${exchanged.access_token}` };
+  return (await fetch(`${base}${profilePath}`, { headers })).json();
+}
+
 describe('mock oauth', () => {
   it('runs the Google code + PKCE flow', async () => {
-    const redirectUri = 'http://localhost:8080/v1/auth/google/callback';
-    const exchanged: { access_token: string } = await (
-      await token('google', await authorize('google', redirectUri), redirectUri)
-    ).json();
-    const profile: Record<string, unknown> = await (
-      await fetch(`${base}/google/userinfo`, { headers: { authorization: `Bearer ${exchanged.access_token}` } })
-    ).json();
+    const profile = await signIn('google', '/google/userinfo');
     assert.deepEqual([profile.sub, profile.name], ['alice', 'Alice']);
   });
 
   it('returns numeric GitHub ids', async () => {
-    const redirectUri = 'http://localhost:8080/v1/auth/github/callback';
-    const exchanged: { access_token: string } = await (
-      await token('github', await authorize('github', redirectUri), redirectUri)
-    ).json();
-    const profile: Record<string, unknown> = await (
-      await fetch(`${base}/github/user`, { headers: { authorization: `Bearer ${exchanged.access_token}` } })
-    ).json();
+    const profile = await signIn('github', '/github/user');
     assert.equal(typeof profile.id, 'number');
     assert.equal(profile.login, 'alice');
   });

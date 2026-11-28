@@ -1,5 +1,5 @@
 import { AgingChart } from '../components/charts';
-import { Empty, ErrorNotice, Form, Loading, Pager, StatBars } from '../components/ui';
+import { ErrorNotice, Form, Loading, PagedList, PageHead, Panel, StatBars, StatTile, Tabs } from '../components/ui';
 import { api, qs } from '../lib/api';
 import {
   CLASS_LABEL,
@@ -7,6 +7,7 @@ import {
   fmtRelative,
   fmtStat,
   SPECIES_ICON,
+  STAT_KEYS,
   TEMPERAMENT_LABEL,
   titleCase,
 } from '../lib/format';
@@ -20,7 +21,7 @@ function pct(part: number, whole: number): string {
   return whole ? `${Math.round((part / whole) * 100)}%` : '—';
 }
 
-export function AnimalCard({ animal }: { animal: AnimalSummary }) {
+function AnimalCard({ animal }: { animal: AnimalSummary }) {
   return (
     <Link
       to={`/animals/${animal.id}`}
@@ -67,62 +68,42 @@ export function AnimalsPage() {
   );
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <div className="eyebrow">The stable</div>
-          <h1>Animals</h1>
-          <p>
-            Every stat is public. Animals age one week per real day, peak in their prime and retire after five seasons.
-          </p>
-        </div>
-      </div>
+      <PageHead
+        eyebrow="The stable"
+        title="Animals"
+        text="Every stat is public. Animals age one week per real day, peak in their prime and retire after five seasons."
+      />
       <div className="filters">
-        <div className="tabs">
-          {[
+        <Tabs
+          options={[
             ['', 'All'],
             ['HORSE', '🐎 Horses'],
             ['GIRAFFE', '🦒 Giraffes'],
             ['SHARK', '🦈 Sharks'],
             ['OCTOPUS', '🐙 Octopuses'],
-          ].map(([value, label]) => (
-            <button
-              key={value}
-              className={species === value ? 'active' : ''}
-              onClick={() => setQuery({ species: value || null })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="tabs">
-          {[
+          ]}
+          value={species}
+          onChange={(value) => setQuery({ species: value || null })}
+        />
+        <Tabs
+          options={[
             ['ACTIVE', 'Active'],
             ['RETIRED', 'Retired'],
             ['ALL', 'Everyone'],
-          ].map(([value, label]) => (
-            <button
-              key={value}
-              className={status === value ? 'active' : ''}
-              onClick={() => setQuery({ status: value === 'ACTIVE' ? null : value })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+          ]}
+          value={status}
+          onChange={(value) => setQuery({ status: value === 'ACTIVE' ? null : value })}
+        />
       </div>
-      {paged.error ? <ErrorNotice error={paged.error} onRetry={paged.reload} /> : null}
-      {paged.loading && !paged.items.length ? (
-        <Loading />
-      ) : paged.items.length === 0 ? (
-        <Empty>No animals match.</Empty>
-      ) : (
-        <div className="cards">
-          {paged.items.map((animal) => (
-            <AnimalCard key={animal.id} animal={animal} />
-          ))}
-        </div>
-      )}
-      <Pager hasMore={paged.hasMore} loading={paged.loading} onMore={paged.loadMore} />
+      <PagedList paged={paged} empty="No animals match.">
+        {(items) => (
+          <div className="cards">
+            {items.map((animal) => (
+              <AnimalCard key={animal.id} animal={animal} />
+            ))}
+          </div>
+        )}
+      </PagedList>
     </div>
   );
 }
@@ -138,52 +119,41 @@ export function AnimalPage({ id }: { id: string }) {
   const a = animal.data;
   return (
     <div className="stack" style={{ gap: 16 }}>
-      <div className="page-head" style={{ marginBottom: 0 }}>
-        <div>
-          <div className="eyebrow">
+      <PageHead
+        flush
+        eyebrow={
+          <>
             <Link to="/animals">Animals</Link> · {titleCase(a.species)}
-          </div>
-          <h1 className="row">
+          </>
+        }
+        title={
+          <>
             <span className="animal-icon">{SPECIES_ICON[a.species]}</span> {a.name}
-          </h1>
-          <p>
+          </>
+        }
+        text={
+          <>
             {titleCase(a.lifeStage)} · {age(a.ageWeeks)} old · career day {a.careerDay} ·{' '}
             {TEMPERAMENT_LABEL[a.temperament]}
             {a.status === 'RETIRED'
               ? ` · retired ${fmtDateTime(a.retiredAt)}${a.retireReason ? ` (${titleCase(a.retireReason)})` : ''}`
               : ''}
             {a.restingUntil ? ` · resting until ${fmtDateTime(a.restingUntil)}` : ''}
-          </p>
-        </div>
-      </div>
+          </>
+        }
+      />
       <div className="tiles">
-        <div className="stat-tile">
-          <div className="label">Runs</div>
-          <div className="value">{a.form.races}</div>
-        </div>
-        <div className="stat-tile">
-          <div className="label">Wins</div>
-          <div className="value">{a.form.wins}</div>
-          <div className="tiny muted">{pct(a.form.wins, a.form.races)} strike rate</div>
-        </div>
-        <div className="stat-tile">
-          <div className="label">Podiums</div>
-          <div className="value">{a.form.podiums}</div>
-          <div className="tiny muted">{pct(a.form.podiums, a.form.races)} top three</div>
-        </div>
-        <div className="stat-tile">
-          <div className="label">Form</div>
+        <StatTile label="Runs" value={a.form.races} />
+        <StatTile label="Wins" value={a.form.wins} note={`${pct(a.form.wins, a.form.races)} strike rate`} />
+        <StatTile label="Podiums" value={a.form.podiums} note={`${pct(a.form.podiums, a.form.races)} top three`} />
+        <StatTile label="Form">
           <div style={{ marginTop: 8 }}>
             <Form last5={a.form.last5} />
           </div>
-        </div>
+        </StatTile>
       </div>
       <div className="grid-2">
-        <section className="card">
-          <div className="card-head">
-            <h2>Stats</h2>
-            <span className="small muted">current · base on hover</span>
-          </div>
+        <Panel title="Stats" note="current · base on hover">
           <StatBars stats={a.current} compare={a.base} />
           <div className="table-wrap" style={{ marginTop: 12 }}>
             <table className="table">
@@ -195,7 +165,7 @@ export function AnimalPage({ id }: { id: string }) {
                 </tr>
               </thead>
               <tbody>
-                {(['velocity', 'stamina', 'acceleration', 'consistency'] as const).map((k) => (
+                {STAT_KEYS.map((k) => (
                   <tr key={k}>
                     <td className="muted">{titleCase(k)}</td>
                     <td className="right num">{fmtStat(k, a.current[k])}</td>
@@ -205,20 +175,12 @@ export function AnimalPage({ id }: { id: string }) {
               </tbody>
             </table>
           </div>
-        </section>
-        <section className="card">
-          <div className="card-head">
-            <h2>Aging curve</h2>
-            <span className="small muted">condition vs base stats</span>
-          </div>
+        </Panel>
+        <Panel title="Aging curve" note="condition vs base stats">
           <AgingChart animal={a} />
-        </section>
+        </Panel>
       </div>
-      <section className="card">
-        <div className="card-head">
-          <h2>Venue form</h2>
-          <span className="small muted">course specialists win more at home</span>
-        </div>
+      <Panel title="Venue form" note="course specialists win more at home">
         {a.venueForm.length === 0 ? (
           <div className="small muted">No runs recorded at any venue yet.</div>
         ) : (
@@ -251,65 +213,62 @@ export function AnimalPage({ id }: { id: string }) {
             </table>
           </div>
         )}
-      </section>
+      </Panel>
       <section className="card flush">
         <div className="card-head" style={{ padding: '14px 16px 0' }}>
           <h2>Race history</h2>
         </div>
-        {history.loading && !history.items.length ? (
-          <Loading />
-        ) : history.items.length === 0 ? (
-          <Empty>No finished races yet.</Empty>
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th>Venue</th>
-                  <th>Class</th>
-                  <th className="right">Pos</th>
-                  <th className="right">Time</th>
-                  <th className="right hide-sm">Laps led</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.items.map((item) => (
-                  <tr key={item.raceId}>
-                    <td className="small">
-                      <Link to={`/races/${item.raceId}`} className="link">
-                        {fmtRelative(item.finishedAt)}
-                      </Link>
-                    </td>
-                    <td>{item.venueName}</td>
-                    <td>
-                      <span className="chip">{CLASS_LABEL[item.class]}</span>
-                    </td>
-                    <td className="right num">
-                      {item.resultStatus && item.resultStatus !== 'FINISHED' ? (
-                        <span className="chip red">
-                          {item.resultStatus === 'DISQUALIFIED'
-                            ? 'DQ'
-                            : item.resultStatus === 'NON_RUNNER'
-                              ? 'NR'
-                              : item.resultStatus}
-                        </span>
-                      ) : (
-                        <>
-                          <b>{item.position ?? '—'}</b>
-                          <span className="muted">/{item.fieldSize}</span>
-                        </>
-                      )}
-                    </td>
-                    <td className="right num">{item.timeSec !== null ? `${item.timeSec.toFixed(2)}s` : '—'}</td>
-                    <td className="right num hide-sm">{item.lapsLed.length ? item.lapsLed.join(', ') : ''}</td>
+        <PagedList paged={history} empty="No finished races yet.">
+          {(items) => (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>When</th>
+                    <th>Venue</th>
+                    <th>Class</th>
+                    <th className="right">Pos</th>
+                    <th className="right">Time</th>
+                    <th className="right hide-sm">Laps led</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        <Pager hasMore={history.hasMore} loading={history.loading} onMore={history.loadMore} />
+                </thead>
+                <tbody>
+                  {items.map((item) => (
+                    <tr key={item.raceId}>
+                      <td className="small">
+                        <Link to={`/races/${item.raceId}`} className="link">
+                          {fmtRelative(item.finishedAt)}
+                        </Link>
+                      </td>
+                      <td>{item.venueName}</td>
+                      <td>
+                        <span className="chip">{CLASS_LABEL[item.class]}</span>
+                      </td>
+                      <td className="right num">
+                        {item.resultStatus && item.resultStatus !== 'FINISHED' ? (
+                          <span className="chip red">
+                            {item.resultStatus === 'DISQUALIFIED'
+                              ? 'DQ'
+                              : item.resultStatus === 'NON_RUNNER'
+                                ? 'NR'
+                                : item.resultStatus}
+                          </span>
+                        ) : (
+                          <>
+                            <b>{item.position ?? '—'}</b>
+                            <span className="muted">/{item.fieldSize}</span>
+                          </>
+                        )}
+                      </td>
+                      <td className="right num">{item.timeSec !== null ? `${item.timeSec.toFixed(2)}s` : '—'}</td>
+                      <td className="right num hide-sm">{item.lapsLed.length ? item.lapsLed.join(', ') : ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </PagedList>
       </section>
     </div>
   );

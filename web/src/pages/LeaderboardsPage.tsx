@@ -1,4 +1,4 @@
-import { Avatar, Empty, ErrorNotice, Loading } from '../components/ui';
+import { Avatar, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Tabs } from '../components/ui';
 import { api, qs, useSession } from '../lib/api';
 import { fmtPoints } from '../lib/format';
 import { useAsync } from '../lib/hooks';
@@ -41,14 +41,8 @@ export function LeaderboardsPage() {
 
   return (
     <div className="stack" style={{ gap: 16 }}>
-      <div className="page-head" style={{ marginBottom: 0 }}>
-        <div>
-          <div className="eyebrow">Seasons</div>
-          <h1>Leaderboards</h1>
-          <p>{hint}</p>
-        </div>
-        <label className="field">
-          <span>Season</span>
+      <PageHead flush eyebrow="Seasons" title="Leaderboards" text={hint}>
+        <Field label="Season">
           <select className="select" value={seasonId ?? ''} onChange={(e) => setQuery({ season: e.target.value })}>
             {(seasons.data ?? []).map((season) => (
               <option key={season.id} value={season.id}>
@@ -56,35 +50,24 @@ export function LeaderboardsPage() {
               </option>
             ))}
           </select>
-        </label>
-      </div>
+        </Field>
+      </PageHead>
       <div className="row wrap">
-        <div className="tabs">
-          {BOARDS.map((b) => (
-            <button
-              key={b.id}
-              className={board === b.id ? 'active' : ''}
-              onClick={() => setQuery({ board: b.id === 'balance' ? null : b.id })}
-              data-board={b.id}
-            >
-              {b.label}
-            </button>
-          ))}
-        </div>
+        <Tabs
+          options={BOARDS.map((b) => [b.id, b.label] as const)}
+          value={board}
+          onChange={(id) => setQuery({ board: id === 'balance' ? null : id })}
+        />
         <span className="spacer" />
         {authed && (
-          <div className="tabs">
-            <button className={!around ? 'active' : ''} onClick={() => setQuery({ around: null })}>
-              Top 50
-            </button>
-            <button
-              className={around ? 'active' : ''}
-              onClick={() => setQuery({ around: 'me' })}
-              data-testid="leaderboard-around-me"
-            >
-              Around me
-            </button>
-          </div>
+          <Tabs
+            options={[
+              ['top', 'Top 50'],
+              ['me', 'Around me', 'leaderboard-around-me'],
+            ]}
+            value={around ? 'me' : 'top'}
+            onChange={(id) => setQuery({ around: id === 'me' ? 'me' : null })}
+          />
         )}
       </div>
       {me && (
@@ -98,7 +81,7 @@ export function LeaderboardsPage() {
         </div>
       )}
       {authed && list.data && !me && (
-        <div className="notice info small">You are not ranked on this board yet. Settle some bets to get on it.</div>
+        <Notice tone="info small">You are not ranked on this board yet. Settle some bets to get on it.</Notice>
       )}
       <section className="card flush">
         {list.error ? <ErrorNotice error={list.error} onRetry={list.reload} /> : null}

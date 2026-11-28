@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ErrorNotice, Lane, Loading, Spinner } from '../components/ui';
 import { api, apiBytes, ApiError } from '../lib/api';
 import { hexToBytes, sha256Hex } from '../lib/crypto';
-import { friendlyCode } from '../lib/errors';
+import { errorCode, friendlyCode } from '../lib/errors';
 import { fmtDateTime, fmtPrice, fmtRaceTime, marketLabel, ordinal } from '../lib/format';
 import { useAsync } from '../lib/hooks';
 import { Link } from '../lib/router';
@@ -65,29 +65,27 @@ function VerifyCommitment({
         }
       }
       details.push(`Hashed with ${via === 'webcrypto' ? 'WebCrypto' : 'built-in SHA-256 (WebCrypto needs HTTPS)'}`);
-      if (seedOk === false || scriptOk === false) {
+      if (seedOk === false || scriptOk === false)
         setState({
           kind: 'bad',
           text: `FAILED · ${seedOk === false ? 'seed' : 'script'} hash differs from the published commitment`,
           details,
         });
-      } else if (seedOk && scriptOk) {
+      else if (seedOk && scriptOk)
         setState({
           kind: 'ok',
           text: 'VERIFIED · seed and script hashes match the commitments published before betting opened',
           details,
         });
-      } else if (seedOk) {
-        setState({ kind: 'partial', text: 'Seed VERIFIED · the script could not be checked', details });
-      } else {
-        setState({ kind: 'partial', text: 'Nothing to check yet', details });
-      }
+      else
+        setState({
+          kind: 'partial',
+          text: seedOk ? 'Seed VERIFIED · the script could not be checked' : 'Nothing to check yet',
+          details,
+        });
     } catch (error) {
-      setState({
-        kind: 'error',
-        text: `Could not verify: ${error instanceof Error ? error.message : 'unknown error'}`,
-        details,
-      });
+      const message = error instanceof Error ? error.message : 'unknown error';
+      setState({ kind: 'error', text: `Could not verify: ${message}`, details });
     }
   };
   return (
@@ -137,26 +135,20 @@ export function RaceResult({
   replayLoading: boolean;
 }) {
   const debouncedVersion = useDebounced(version, 700);
-  const { data, error, loading, reload } = useAsync(
-    () => api<RaceResultResponse>(`/v1/races/${raceId}/result`),
-    [raceId, debouncedVersion],
-  );
-  const result = data;
+  const {
+    data: result,
+    error,
+    loading,
+    reload,
+  } = useAsync(() => api<RaceResultResponse>(`/v1/races/${raceId}/result`), [raceId, debouncedVersion]);
 
   if (!result) {
-    if (error) {
-      if (error instanceof ApiError && error.code === 'RACE_NOT_FINISHED') return null;
-      return (
-        <section className="card" data-testid="race-result">
-          <ErrorNotice error={error} onRetry={reload} />
-        </section>
-      );
-    }
-    return loading ? (
+    if (errorCode(error) === 'RACE_NOT_FINISHED' || (!error && !loading)) return null;
+    return (
       <section className="card" data-testid="race-result">
-        <Loading label="Loading result…" />
+        {error ? <ErrorNotice error={error} onRetry={reload} /> : <Loading label="Loading result…" />}
       </section>
-    ) : null;
+    );
   }
 
   const allEntrants = result.race.entrants?.length ? result.race.entrants : entrants;
