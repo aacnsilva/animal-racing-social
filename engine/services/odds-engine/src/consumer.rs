@@ -5,7 +5,7 @@ use ars_infra::kafka::{MARKET_EVENTS, RACE_LIFECYCLE, RACE_TICKS, consume};
 use ars_proto::envelope::Payload;
 use ars_proto::{
     Envelope, MarketClosed, MarketOpened, MarketResulted, MarketVoided, RaceCancelled,
-    RaceFinished, RaceScheduled, RaceTick,
+    RaceFinished, RaceLocked, RaceScheduled, RaceStarted, RaceTick,
 };
 use race_engine_core::{EntrantState, RevealedEntrant};
 
@@ -131,6 +131,15 @@ fn handle(app: &Shared, envelope: Envelope) -> bool {
             let entry = registry.races.entry(scheduled.race_id).or_default();
             entry.info = Some(info);
             entry.prepared = None;
+            entry.warming = false;
+        }
+        Payload::RaceLocked(RaceLocked { race_id, .. })
+        | Payload::RaceStarted(RaceStarted { race_id, .. }) => {
+            let claimed = registry.claim_warm(race_id);
+            drop(registry);
+            if claimed {
+                crate::live::warm(app, race_id);
+            }
         }
         Payload::RaceFinished(RaceFinished { race_id, .. })
         | Payload::RaceCancelled(RaceCancelled { race_id, .. }) => registry.drop_race(race_id),
@@ -168,10 +177,7 @@ fn handle(app: &Shared, envelope: Envelope) -> bool {
                 crate::STALE_TICKS.add(1, &[]);
             }
             let should_price = apply_tick(&mut registry, &tick) && !stale;
-            let has_markets = registry
-                .markets
-                .values()
-                .any(|market| market.race_id == race_id && market.kind != MarketKind::Tricast);
+            let has_markets = registry.has_priceable_markets(race_id);
             drop(registry);
             if should_price && has_markets {
                 crate::live::request(app, race_id);

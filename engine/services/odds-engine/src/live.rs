@@ -87,12 +87,57 @@ pub async fn prepare(app: &Shared, race_id: i64) -> Res<(Arc<PreparedRace>, Stri
     drop(conn);
     let prepared = PreparedRace::new(&params, &venue, &info.species, info.laps, &info.entrants)?;
     let prepared = Arc::new(prepared);
-    if let Ok(mut registry) = app.registry()
-        && let Some(entry) = registry.races.get_mut(&race_id)
-    {
-        entry.prepared = Some(prepared.clone());
-    }
+    let prepared = match app.registry() {
+        Ok(mut registry) => match registry.races.get_mut(&race_id) {
+            Some(entry) => entry.prepared.get_or_insert(prepared).clone(),
+            None => prepared,
+        },
+        Err(_) => prepared,
+    };
     Ok((prepared, info.race_class))
+}
+
+pub fn warm(app: &Shared, race_id: i64) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        if let Err(err) = warm_once(&app, race_id).await {
+            tracing::warn!(raceId = %race_id, "race {race_id}: hidden model warm-up failed: {err}");
+        }
+    });
+}
+
+fn still_current(app: &Shared, race_id: i64, prepared: &Arc<PreparedRace>) -> bool {
+    app.registry().is_ok_and(|registry| {
+        registry
+            .races
+            .get(&race_id)
+            .and_then(|entry| entry.prepared.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(current, prepared))
+    })
+}
+
+async fn warm_once(app: &Shared, race_id: i64) -> Res<()> {
+    let (prepared, _) = prepare(app, race_id).await?;
+    if prepared.hidden_model_ready() || !still_current(app, race_id, &prepared) {
+        return Ok(());
+    }
+    let permit = app.compute.acquire().await.map_err(|err| err.to_string())?;
+    if prepared.hidden_model_ready() || !still_current(app, race_id, &prepared) {
+        return Ok(());
+    }
+    let started = Instant::now();
+    tokio::task::spawn_blocking(move || prepared.warm_hidden_model())
+        .await
+        .context("hidden model task")?;
+    drop(permit);
+    let elapsed = started.elapsed();
+    tracing::info!(
+        raceId = %race_id,
+        elapsedMs = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "race {race_id}: hidden model ready in {} ms",
+        elapsed.as_millis()
+    );
+    Ok(())
 }
 
 pub fn selections_for(

@@ -48,6 +48,30 @@ export async function enqueueRaw(
   );
 }
 
+export type OutboxMessage = { topic: string; key: string; body: Payload };
+
+export async function enqueueMany(
+  db: Queryable,
+  schema: OutboxSchema,
+  messages: readonly OutboxMessage[],
+): Promise<void> {
+  if (messages.length === 0) return;
+  const headers = tracing() ? injectHeaders() : {};
+  await db.query(
+    `INSERT INTO ${schema}.outbox (topic, msg_key, event_type, payload, headers)
+     SELECT m.topic, m.msg_key, m.event_type, m.payload, $5::jsonb
+     FROM unnest($1::text[], $2::text[], $3::text[], $4::bytea[]) WITH ORDINALITY AS m(topic, msg_key, event_type, payload, ord)
+     ORDER BY m.ord`,
+    [
+      messages.map((message) => message.topic),
+      messages.map((message) => message.key),
+      messages.map((message) => typeName(message.body.$case)),
+      messages.map((message) => encodeEnvelope(message.body)),
+      JSON.stringify(headers),
+    ],
+  );
+}
+
 type OutboxRow = {
   outbox_id: string;
   topic: string;

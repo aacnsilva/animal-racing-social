@@ -4,6 +4,7 @@ import { many, one } from '../../lib/db.ts';
 import { ApiError, found, pathId, Reply, v, type Router } from '../../lib/http.ts';
 import { entrantKey } from '../../lib/ids.ts';
 import { callRaw, raceEngine } from '../../lib/internal.ts';
+import { LruCache } from '../../lib/lru.ts';
 import { HOUR_MS, iso } from '../../lib/time.ts';
 import { marketsForRace } from '../../read/markets.ts';
 import { liveState, loadRace, RACE_SELECT, raceJson } from '../../read/races.ts';
@@ -11,12 +12,41 @@ import { paging, type Deps } from './context.ts';
 
 const UPCOMING = ['SCHEDULED', 'OPEN', 'LOCKED', 'LIVE'];
 const STATUSES = ['SCHEDULED', 'OPEN', 'LOCKED', 'LIVE', 'FINISHED', 'SETTLED', 'CANCELLED'] as const;
-const scriptCache = new Map<string, Buffer>();
+type ReplayTick = { tick: number };
+type ReplayTicks = { ticks: ReplayTick[]; sorted: boolean };
+
+const scriptCache = new LruCache<Buffer>(16);
+const tickCache = new LruCache<Promise<ReplayTicks>>(8);
 
 function remember(raceId: string, script: Buffer): Buffer {
-  scriptCache.set(raceId, script);
-  while (scriptCache.size > 16) scriptCache.delete(scriptCache.keys().next().value!);
-  return script;
+  return scriptCache.set(raceId, script);
+}
+
+export function ticksFrom({ ticks, sorted }: ReplayTicks, fromTick: number): ReplayTick[] {
+  if (!sorted) return ticks.filter((tick) => tick.tick >= fromTick);
+  let low = 0;
+  let high = ticks.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (ticks[mid].tick < fromTick) low = mid + 1;
+    else high = mid;
+  }
+  return ticks.slice(low);
+}
+
+export function indexTicks(ticks: ReplayTick[]): ReplayTicks {
+  return { ticks, sorted: ticks.every((tick, index) => index === 0 || ticks[index - 1].tick <= tick.tick) };
+}
+
+export function replayTicks(deps: Deps, raceId: string): Promise<ReplayTicks> {
+  const cached = tickCache.get(raceId);
+  if (cached) return cached;
+  const loading = scriptBytes(deps, raceId).then((bytes) => {
+    const script: { ticks: ReplayTick[] } = JSON.parse(bytes.toString('utf8'));
+    return indexTicks(script.ticks);
+  });
+  void loading.catch(() => tickCache.delete(raceId, loading));
+  return tickCache.set(raceId, loading);
 }
 
 async function finishedRace(deps: Deps, raceId: string) {
@@ -200,8 +230,6 @@ export function raceRoutes(router: Router, deps: Deps): void {
 
   router.get('/v1/races/:raceId/ticks', async (ctx) => {
     const fromTick = ctx.query.get('fromTick') ? v.int(ctx.query.get('fromTick'), 'fromTick', { min: 0 }) : 0;
-    const script = JSON.parse((await scriptBytes(deps, pathId(ctx, 'raceId'))).toString('utf8'));
-    const ticks: { tick: number }[] = script.ticks;
-    return ticks.filter((tick) => tick.tick >= fromTick);
+    return ticksFrom(await replayTicks(deps, pathId(ctx, 'raceId')), fromTick);
   });
 }
