@@ -33,7 +33,10 @@ const numericId = (subject: string) =>
 
 async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
+  for await (const chunk of req) {
+    const buffer: Buffer = chunk;
+    chunks.push(buffer);
+  }
   const text = Buffer.concat(chunks).toString('utf8');
   if ((req.headers['content-type'] ?? '').includes('application/json'))
     return new URLSearchParams(JSON.parse(text || '{}'));
@@ -42,7 +45,10 @@ async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
 
 async function receiveWebhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
+  for await (const chunk of req) {
+    const buffer: Buffer = chunk;
+    chunks.push(buffer);
+  }
   const text = Buffer.concat(chunks).toString('utf8');
   webhooks.push({ receivedAt: new Date().toISOString(), body: text.startsWith('{') ? JSON.parse(text) : text });
   if (webhooks.length > 200) webhooks.shift();
@@ -143,7 +149,7 @@ function profile(req: IncomingMessage, res: ServerResponse, provider: ProviderId
   return json(res, 200, { id: numericId(subject), login: subject, name, email: email || null, avatar_url: null });
 }
 
-export const server = createServer(async (req, res) => {
+async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   try {
     if (req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, { ok: true });
@@ -167,6 +173,10 @@ export const server = createServer(async (req, res) => {
       error_description: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+export const server = createServer((req, res) => {
+  void handle(req, res);
 });
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import { server } from './server.ts';
 
 let base = '';
 before(async () => {
   await new Promise<void>((resolve) => server.listen(0, resolve));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  base = `http://127.0.0.1:${address.port}`;
 });
 after(() => server.close());
 
@@ -60,26 +61,26 @@ async function signIn(provider: 'google' | 'github', profilePath: string): Promi
   return (await fetch(`${base}${profilePath}`, { headers })).json();
 }
 
-describe('mock oauth', () => {
-  it('runs the Google code + PKCE flow', async () => {
+void describe('mock oauth', () => {
+  void it('runs the Google code + PKCE flow', async () => {
     const profile = await signIn('google', '/google/userinfo');
     assert.deepEqual([profile.sub, profile.name], ['alice', 'Alice']);
   });
 
-  it('returns numeric GitHub ids', async () => {
+  void it('returns numeric GitHub ids', async () => {
     const profile = await signIn('github', '/github/user');
     assert.equal(typeof profile.id, 'number');
     assert.equal(profile.login, 'alice');
   });
 
-  it('rejects a wrong PKCE verifier and single-use codes', async () => {
+  void it('rejects a wrong PKCE verifier and single-use codes', async () => {
     const redirectUri = 'http://localhost:8080/v1/auth/google/callback';
     const code = await authorize('google', redirectUri);
     assert.equal((await token('google', code, redirectUri, 'wrong-verifier')).status, 400);
     assert.equal((await token('google', code, redirectUri)).status, 400);
   });
 
-  it('records Discord webhook deliveries', async () => {
+  void it('records Discord webhook deliveries', async () => {
     const posted = await fetch(`${base}/webhooks/discord`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
