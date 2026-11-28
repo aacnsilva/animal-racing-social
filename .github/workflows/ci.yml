@@ -42,16 +42,18 @@ jobs:
       - name: Mock OAuth tests
         working-directory: mock-oauth
         run: npm test
-      - name: Web build
+      - name: Web build and property tests
         working-directory: web
         run: |
           npm ci
           npm run build
+          npm test
       - name: E2E typecheck
         working-directory: e2e
         run: |
           npm ci
           npm run typecheck
+          npm run test:unit
 
   lint:
     runs-on: ubuntu-latest

@@ -11,6 +11,7 @@ import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { withSpan } from '../../lib/telemetry.ts';
 import { DAY_MS } from '../../lib/time.ts';
 import { dbPrice, readPrice, writePrice } from '../../read/prices.ts';
+import { canCreateMarkets, lockAction, pendingAtStart } from '../../domain/marketLifecycle.ts';
 import {
   expandTemplate,
   shouldCloseInRunning,
@@ -190,7 +191,7 @@ export class MarketManager {
 
   async createMarkets(scheduled: PayloadOf<'raceScheduled'>): Promise<void> {
     const race = await one(this.pool, 'SELECT status FROM racing.races WHERE race_id = $1', [scheduled.raceId]);
-    if (!race || race.status === 'CANCELLED') return;
+    if (!canCreateMarkets(race?.status)) return;
     const existing = await one(this.pool, 'SELECT 1 FROM market.markets WHERE race_id = $1 LIMIT 1', [
       scheduled.raceId,
     ]);
@@ -270,7 +271,7 @@ export class MarketManager {
   async onLocked(raceId: string): Promise<void> {
     await this.inRace(raceId, async (client) => {
       const race = await one(client, 'SELECT status FROM racing.races WHERE race_id = $1', [raceId]);
-      const started = race?.status !== 'LOCKED';
+      const status = race?.status ?? null;
       const open = await many<MarketRow>(
         client,
         `SELECT * FROM market.markets WHERE race_id = $1 AND status = 'OPEN' FOR UPDATE`,
@@ -278,8 +279,9 @@ export class MarketManager {
       );
       for (const market of open) {
         await this.snapshot(client, market.market_id, 'AT_LOCK');
-        if (market.closes_rule?.at === 'LOCK') await this.close(client, raceId, market, 'OPEN', 'lock');
-        else if (!started) await this.suspend(client, raceId, market, 'LOCK');
+        const action = lockAction(market.closes_rule, status);
+        if (action === 'CLOSE') await this.close(client, raceId, market, 'OPEN', 'lock');
+        else if (action === 'SUSPEND') await this.suspend(client, raceId, market, 'LOCK');
       }
     });
   }
@@ -298,7 +300,8 @@ export class MarketManager {
         [raceId],
       );
       for (const market of pending) {
-        if (market.closes_rule?.at === 'LOCK') await this.close(client, raceId, market, 'PENDING', 'late', null);
+        if (pendingAtStart(market.closes_rule) === 'CLOSE')
+          await this.close(client, raceId, market, 'PENDING', 'late', null);
         else await this.openMarket(client, raceId, market.market_id, 'start');
       }
       const open = await many(client, `SELECT market_id FROM market.markets WHERE race_id = $1 AND status = 'OPEN'`, [

@@ -102,7 +102,11 @@ That stops everything and wipes the data.
 | TypeScript unit tests                                                                       | `cd server && npm ci && npm test`                                            |
 | Mock OAuth tests                                                                            | `cd mock-oauth && npm test`                                                  |
 | Engine tests                                                                                | `cd engine && cargo test --workspace`                                        |
+| Web property tests                                                                          | `cd web && npm ci && npm test`                                               |
+| E2E helper property tests                                                                   | `cd e2e && npm ci && npm run test:unit`                                      |
 | Playwright UI (desktop and Pixel 7 mobile) and observability tests (stack running on :8080) | `cd e2e && npm ci && npx playwright install chromium && npx playwright test` |
+
+Every bug fixed so far has a property-based regression test that runs on generated inputs. The runners are dependency-free and seeded, so runs are deterministic and offline: `engine/crates/ars-prop` for Rust and `shared/testing/property.ts` for TypeScript. Both shrink a failure to a minimal input and print the seed; set `ARS_PROP_SEED` to explore other inputs and `ARS_PROP_SCALE` to multiply the number of cases.
 
 After changing `proto/`, regenerate the TypeScript types with `cd server && npm run gen` (needs `protoc`); CI fails if they are stale.
 

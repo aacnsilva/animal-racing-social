@@ -23,6 +23,7 @@ import {
   type Species,
 } from '../../domain/scheduler.ts';
 import { SPECIES_HABITAT } from '../../domain/species.ts';
+import { relistReason, type RelistReason } from '../../domain/relist.ts';
 
 const FIELD_MIN = () => envInt('FIELD_MIN', 6);
 const FIELD_MAX = () => envInt('FIELD_MAX', 10);
@@ -279,30 +280,42 @@ async function fillHorizon(runtime: Runtime): Promise<void> {
   }
 }
 
-const STALE_RACES_SQL = `
-  SELECT r.race_id,
-         CASE WHEN split_part(r.engine_version, '+', 1) <> split_part(e.engine_version, '+', 1)
-              THEN 'ENGINE_RETIRED' ELSE 'MARKETS_OUTDATED' END AS reason
+const RELIST_CANDIDATES_SQL = `
+  SELECT r.race_id, r.engine_version AS race_engine, e.engine_version AS active_engine,
+         (SELECT min(m.template_version) FROM market.markets m WHERE m.race_id = r.race_id) AS oldest_market_template,
+         t.version AS active_template
   FROM racing.races r
   JOIN racing.engine_versions e ON e.is_active
+  LEFT JOIN market.market_templates t ON t.race_class = r.race_class AND t.is_active
   WHERE r.status IN ('SCHEDULED', 'OPEN') AND r.betting_closes_at > now()
-    AND (
-      split_part(r.engine_version, '+', 1) <> split_part(e.engine_version, '+', 1)
-      OR EXISTS (
-        SELECT 1 FROM market.markets m
-        JOIN market.market_templates t ON t.race_class = r.race_class AND t.is_active
-        WHERE m.race_id = r.race_id AND m.template_version < t.version
-      )
-    )
-  ORDER BY r.start_at
-  LIMIT 50`;
+  ORDER BY r.start_at`;
+
+type RelistRow = {
+  race_id: string;
+  race_engine: string;
+  active_engine: string;
+  oldest_market_template: number | null;
+  active_template: number | null;
+};
 
 async function relistStaleRaces(runtime: Runtime): Promise<void> {
-  const stale = await many<{ race_id: string; reason: string }>(runtime.pool, STALE_RACES_SQL);
+  const candidates = await many<RelistRow>(runtime.pool, RELIST_CANDIDATES_SQL);
+  const stale = candidates
+    .map((row) => ({
+      raceId: row.race_id,
+      reason: relistReason({
+        raceEngine: row.race_engine,
+        activeEngine: row.active_engine,
+        oldestMarketTemplate: row.oldest_market_template,
+        activeTemplate: row.active_template,
+      }),
+    }))
+    .filter((race): race is { raceId: string; reason: RelistReason } => race.reason !== null)
+    .slice(0, 50);
   if (stale.length === 0) return;
   await withSpan('scheduler.relist_stale', { root: true, attributes: { 'ars.stale': stale.length } }, () =>
     tx(runtime.pool, async (client) => {
-      for (const race of stale) await cancelRace(client, race.race_id, race.reason);
+      for (const race of stale) await cancelRace(client, race.raceId, race.reason);
     }),
   );
 }

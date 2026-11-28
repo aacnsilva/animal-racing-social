@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { TrackPath } from '../lib/track';
+import { gridIndices, type TrackPath } from '../lib/track';
 import { acacia, broadleaf, bush, cactus, conifer, grassTuft, palm, rock, swayMaterial } from './foliage';
 import { bufferGeometry, extendShader, fbm2, noise2 } from './kit';
 import { addMacroVariation, surfaceMaterial, surfaceTextures } from './textures';
@@ -188,11 +188,11 @@ function ribbon(
   const position: number[] = [];
   const uv: number[] = [];
   const colors: number[] = [];
-  const index: number[] = [];
   const columns = offsets.length;
   const p = { x: 0, y: 0, z: 0 };
   const color = new THREE.Color();
-  track.samples(step).forEach((s, i) => {
+  const samples = track.samples(step);
+  samples.forEach((s) => {
     offsets.forEach((offset, c) => {
       track.point(s, offset, p);
       position.push(p.x, p.y + lifts[c], p.z);
@@ -201,17 +201,8 @@ function ribbon(
       paint?.(color, s, c);
       colors.push(color.r, color.g, color.b);
     });
-    if (i === 0) return;
-    for (let c = 0; c < columns - 1; c += 1) {
-      const p00 = (i - 1) * columns + c;
-      const p01 = p00 + 1;
-      const p10 = i * columns + c;
-      const p11 = p10 + 1;
-      if (track.winding > 0) index.push(p00, p10, p01, p01, p10, p11);
-      else index.push(p00, p01, p10, p01, p11, p10);
-    }
   });
-  const geometry = bufferGeometry({ position, uv, color: colors }, index);
+  const geometry = bufferGeometry({ position, uv, color: colors }, gridIndices(samples.length, columns, track.winding));
   geometry.computeVertexNormals();
   return geometry;
 }

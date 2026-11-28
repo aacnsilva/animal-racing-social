@@ -193,6 +193,10 @@ struct Sealed {
     script_hash_hex: String,
 }
 
+fn sealed_message(race_id: i64, engine_version: &str, script_hash: &str) -> String {
+    format!("race {race_id} sealed: engine {engine_version} scriptHash {script_hash}")
+}
+
 fn input_mismatches(command: &GenerateScript, race: &RaceRow) -> Vec<String> {
     let text = |value: &str| (!value.is_empty()).then(|| value.to_string());
     let number = |value: u32| (value != 0).then(|| value.to_string());
@@ -307,9 +311,8 @@ async fn generate(
         raceId = %race_id,
         engineVersion = %race.engine_version,
         scriptHash = %sealed.script_hash_hex,
-        "race {race_id} sealed: engine {} scriptHash {}",
-        race.engine_version,
-        sealed.script_hash_hex
+        "{}",
+        sealed_message(race_id, &race.engine_version, &sealed.script_hash_hex)
     );
     publish_sealed(
         producer,
@@ -378,4 +381,66 @@ async fn seal(
         script_hash,
         script_hash_hex: sealed.script_hash,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use ars_prop::{Config, check, ensure};
+
+    use super::sealed_message;
+
+    fn numbers(text: &str) -> BTreeSet<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn sealing_logs_only_public_facts_2ac50d8() {
+        check(
+            "the sealing log line never carries the finish tick or script size",
+            Config::cases(2000),
+            |source| {
+                let race_id = source.i64_in(1, i64::MAX);
+                let version = format!(
+                    "{}.{}.{}",
+                    source.u32_in(0, 9),
+                    source.u32_in(0, 20),
+                    source.u32_in(0, 20)
+                );
+                let hash: [u8; 32] = source.bytes();
+                let secrets = (
+                    source.u32_in(1, 20_000),
+                    source.usize_in(1_000, 50_000_000),
+                    source.usize_in(100, 5_000_000),
+                );
+                (race_id, version, hex::encode(hash), secrets)
+            },
+            |(race_id, version, hash, (finish_tick, json_bytes, compressed_bytes))| {
+                let message = sealed_message(*race_id, version, hash);
+                let public = numbers(&format!("{race_id} {version} {hash}"));
+                let logged = numbers(&message);
+                ensure(logged.is_subset(&public), || {
+                    format!("'{message}' logs numbers that are not public")
+                })?;
+                for secret in [
+                    finish_tick.to_string(),
+                    json_bytes.to_string(),
+                    compressed_bytes.to_string(),
+                ] {
+                    ensure(
+                        !logged.contains(&secret) || public.contains(&secret),
+                        || format!("'{message}' reveals {secret}"),
+                    )?;
+                }
+                ensure(
+                    !message.contains("finishTick") && !message.contains("bytes"),
+                    || format!("'{message}' describes sealed facts"),
+                )
+            },
+        );
+    }
 }

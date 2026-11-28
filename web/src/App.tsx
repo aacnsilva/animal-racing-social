@@ -15,7 +15,8 @@ import {
 } from './lib/app';
 import { friendlyCode } from './lib/errors';
 import { useStore } from './lib/hooks';
-import { Link, matchPath, useLocation } from './lib/router';
+import { floatsComboSlip, matchPath } from './lib/paths';
+import { Link, useLocation } from './lib/router';
 import { AdminPage } from './pages/AdminPage';
 import { AnimalPage, AnimalsPage } from './pages/AnimalsPage';
 import { LeaderboardsPage } from './pages/LeaderboardsPage';
@@ -172,7 +173,7 @@ export function App({ authError }: { authError: string | null }) {
         Animal Racing Social is a portfolio project. Fictional animals, fictional points: no real money, prizes or
         wagering of any kind.
       </footer>
-      {!matchPath('/races/:id', path) && <ComboSlip />}
+      {floatsComboSlip(path) && <ComboSlip />}
       <LifesaverRescue />
       <Toasts />
     </div>

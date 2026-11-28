@@ -95,6 +95,8 @@ pub fn round_probability(probability: f64) -> f64 {
     (probability * 1_000_000.0).round() / 1_000_000.0
 }
 
+pub const DEFAULT_LIVE_BUDGET_MS: u32 = 600;
+
 pub fn live_runs(max: u32, min: u32, budget_secs: f64, seconds_per_run: Option<f64>) -> u32 {
     let min = min.min(max);
     let Some(per_run) = seconds_per_run.filter(|value| value.is_finite() && *value > 0.0) else {
@@ -171,5 +173,65 @@ mod tests {
         assert_eq!(against(0.25).to_bits(), 0.75_f64.to_bits());
         assert_eq!(against(1.000_000_1).to_bits(), 0.0_f64.to_bits());
         assert_eq!(price(against(0.5), 0.05).to_bits(), 1.9_f64.to_bits());
+    }
+
+    #[test]
+    fn live_run_counts_fit_the_repricing_budget_dd63267() {
+        ars_prop::check(
+            "live run counts stay within bounds and budget",
+            ars_prop::Config::cases(3000),
+            |source| {
+                let max = source.u32_in(1, 20_000);
+                let min = source.u32_in(1, 20_000);
+                let budget = source.f64_in(0.05, 3.0);
+                let per_run = match source.u8_in(0, 3) {
+                    0 => None,
+                    1 => Some(f64::NAN),
+                    2 => Some(-source.f64_in(0.0, 1.0)),
+                    _ => Some(source.f64_in(1e-7, 0.01)),
+                };
+                (max, min, budget, per_run)
+            },
+            |&(max, min, budget, per_run)| {
+                let runs = live_runs(max, min, budget, per_run);
+                let floor = min.min(max);
+                ars_prop::ensure(runs >= floor && runs <= max, || {
+                    format!("{runs} runs outside {floor}..={max}")
+                })?;
+                if let Some(cost) = per_run.filter(|cost| cost.is_finite() && *cost > 0.0)
+                    && runs > floor
+                {
+                    ars_prop::ensure(f64::from(runs) * cost <= budget + 1e-9, || {
+                        format!(
+                            "{runs} runs x {cost} s = {} s over the {budget} s budget",
+                            f64::from(runs) * cost
+                        )
+                    })?;
+                }
+                Ok(())
+            },
+        );
+    }
+
+    const REPRICE_SLO_MS: u32 = 1500;
+
+    #[test]
+    fn default_live_budget_leaves_headroom_under_the_reprice_slo_8289889() {
+        ars_prop::check(
+            "default budget keeps Monte Carlo well inside the SLO",
+            ars_prop::Config::cases(2000),
+            |source| source.f64_in(1e-6, 0.005),
+            |&per_run| {
+                let budget = f64::from(DEFAULT_LIVE_BUDGET_MS) / 1000.0;
+                let runs = live_runs(2000, 500, budget, Some(per_run));
+                let spent_ms = f64::from(runs) * per_run * 1000.0;
+                let slo = f64::from(REPRICE_SLO_MS);
+                ars_prop::ensure(runs == 500 || spent_ms <= slo * 0.4 + 1e-6, || {
+                    format!(
+                        "{runs} runs take {spent_ms:.0} ms, leaving under 60% of the {slo} ms SLO"
+                    )
+                })
+            },
+        );
     }
 }

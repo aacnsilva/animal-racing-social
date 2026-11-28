@@ -4,6 +4,7 @@ import { onBet, onCashoutRejected, publishBet, refreshWallet, watchBet } from '.
 import { uuid } from '../lib/crypto';
 import { betPrice, outcomeTone } from '../lib/bets';
 import { errorCode, friendlyCode, friendlyError } from '../lib/errors';
+import { isDeadBet, legDotStatus } from '../lib/betDisplay';
 import { fmtDateTime, fmtPoints, fmtPrice, fmtTime, legPrice, marketLabel, selectionLabel } from '../lib/format';
 import { Link } from '../lib/router';
 import type { Bet, CashOutQuote, Race } from '../lib/types';
@@ -218,7 +219,7 @@ export function BetCard({
       : firstLeg
         ? selectionLabel(firstLeg.selection, races[firstLeg.raceId]?.entrants)
         : 'Bet';
-  const dead = bet.status === 'LOST' || bet.status === 'REJECTED';
+  const dead = isDeadBet(bet.status);
   return (
     <div
       className={`bet-card${dead ? ' lost' : ''}`}
@@ -235,7 +236,7 @@ export function BetCard({
           const race = races[leg.raceId];
           return (
             <div className="leg" key={leg.legId}>
-              <span className={`dot ${dead && leg.status === 'OPEN' ? 'LOST' : leg.status}`} />
+              <span className={`dot ${legDotStatus(bet.status, leg.status)}`} />
               <span style={{ minWidth: 0, flex: 1 }}>
                 {bet.type === 'COMBO' && <b>{selectionLabel(leg.selection, race?.entrants)} · </b>}
                 {marketLabel(leg.marketType, leg.marketParams)}

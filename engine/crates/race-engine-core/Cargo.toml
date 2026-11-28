@@ -15,6 +15,7 @@ hex.workspace = true
 libm.workspace = true
 
 [dev-dependencies]
+ars-prop.workspace = true
 rand_chacha.workspace = true
 
 [lints]

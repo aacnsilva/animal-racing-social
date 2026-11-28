@@ -13,6 +13,7 @@ import type { WorldSample } from './protocol';
 import { ANIMALS, fmtRaceTime, gridPosition, ordinal, SLOT_COLORS, type GridEntry } from './roster';
 import { loadTrack, type Pose, type Track } from './tracks';
 import { buildWorld, type World } from './world';
+import { LoadingGate, restAfterFrame, WARM_LIMIT_MS } from './frameloop';
 
 export type RaceSetup = {
   trackId: string;
@@ -68,7 +69,6 @@ type Racer = {
 const INTERP_DELAY_MS = 150;
 const EMPTY_SAMPLE: WorldSample = [0, 0, 0, 0, 0, 0, 0];
 const SEND_MS = 80;
-const WARM_LIMIT_MS = 12_000;
 const pose: Pose = { x: 0, z: 0, heading: 0, tx: 0, tz: 0, nx: 0, nz: 0 };
 const botState: BotState = { s: 0, lat: 0, speed: 0, boosting: false };
 
@@ -145,13 +145,12 @@ export class Game {
   private dust: Dust;
   private focus = new THREE.Vector3();
   private pending: THREE.Object3D[] = [];
-  private warm = 0;
   private software = false;
   private compiling = false;
   private lastFov = 0;
   private began = 0;
   private startAt = 0;
-  private ready = false;
+  private gate = new LoadingGate(0);
   private batch = 1;
   private previous = 0;
   private rested = 0;
@@ -292,6 +291,7 @@ export class Game {
     }
     this.last = performance.now();
     this.began = this.last;
+    this.gate = new LoadingGate(this.began);
     this.previous = this.last;
     this.raf = requestAnimationFrame(this.loop);
   }
@@ -905,15 +905,11 @@ export class Game {
     const frameMs = now - this.last;
     this.last = now;
     const dt = Math.min(0.05, frameMs / 1000);
-    if (!this.ready) {
-      if (this.pending.length === 0) this.warm += 1;
-      if (this.warm > 3 || now - this.began > WARM_LIMIT_MS) {
-        this.ready = true;
-        this.hud.loading?.classList.add('done');
-        this.events.onReady();
-      }
+    if (this.gate.frame(now, this.pending.length)) {
+      this.hud.loading?.classList.add('done');
+      this.events.onReady();
     }
-    const holding = !this.ready && this.setup.startAt === null;
+    const holding = this.gate.holdsClock(this.setup.startAt !== null);
     if (!this.paused && !holding) {
       this.elapsed += dt;
       if (this.setup.startAt === null) this.localClock += dt * 1000;
@@ -956,13 +952,12 @@ export class Game {
     this.previous = began;
     const cost = Math.max(performance.now() - began, Math.min(2000, wall) - 17);
     this.batch = cost < 16 ? Math.min(64, this.batch * 2) : Math.max(1, this.batch >> 1);
-    if (this.software && cost > 34) {
-      this.rested = Math.min(500, cost * 1.5);
+    this.rested = restAfterFrame(cost, this.software);
+    if (this.rested > 0) {
       this.timer = window.setTimeout(() => {
         this.raf = requestAnimationFrame(this.loop);
       }, this.rested);
     } else {
-      this.rested = 0;
       this.raf = requestAnimationFrame(this.loop);
     }
   };

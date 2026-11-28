@@ -9,6 +9,7 @@ import { bufferGeometry, canvasTexture, stripIndices } from './kit';
 import { Particles, PARTICLE_STYLES } from './particles';
 import type { Frame, FrameEntrant, FrameSource } from './playback';
 import { Pipeline, softwareRendered } from './post';
+import { canvasTouchAction } from './viewport';
 import { buildLandVenue, type LandVenue } from './terrain';
 import { buildWaterVenue, waterTheme } from './water';
 
@@ -144,7 +145,7 @@ export class RaceScene {
     this.controls.minDistance = 15;
     this.controls.maxDistance = this.track.size * 3;
     this.controls.enabled = false;
-    this.renderer.domElement.style.touchAction = 'pan-y';
+    this.renderer.domElement.style.touchAction = canvasTouchAction(this.mode);
 
     this.aquatic = waterTheme(options.surface) !== null;
     let facing: number | null = null;
@@ -202,7 +203,7 @@ export class RaceScene {
     this.mode = mode;
     this.snapCamera = true;
     this.controls.enabled = mode === 'overview';
-    this.renderer.domElement.style.touchAction = mode === 'overview' ? 'none' : 'pan-y';
+    this.renderer.domElement.style.touchAction = canvasTouchAction(mode);
     if (mode === 'overview') {
       const size = this.track.size;
       this.camera.fov = 50;

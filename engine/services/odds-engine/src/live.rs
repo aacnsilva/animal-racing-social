@@ -267,3 +267,36 @@ async fn price_once(app: &Shared, race_id: i64) -> Res<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use ars_prop::{Config, check, ensure};
+
+    use super::race_seed;
+
+    #[test]
+    fn live_pricing_reuses_one_seed_per_race_c1662d2() {
+        check(
+            "live Monte Carlo seeds are fixed per race and distinct across races",
+            Config::cases(3000),
+            |source| {
+                let race = source.i64_in(i64::MIN, i64::MAX);
+                let other = if source.bool() {
+                    race
+                } else {
+                    source.i64_in(i64::MIN, i64::MAX)
+                };
+                (race, other)
+            },
+            |&(race, other)| {
+                ensure(race_seed(race) == race_seed(race), || {
+                    format!("race {race} reprices with a different seed")
+                })?;
+                ensure(
+                    (race_seed(race) == race_seed(other)) == (race == other),
+                    || format!("races {race} and {other} share common random numbers"),
+                )
+            },
+        );
+    }
+}

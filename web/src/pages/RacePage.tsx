@@ -7,6 +7,7 @@ import { friendlyError } from '../lib/errors';
 import { useAsync, useNow } from '../lib/hooks';
 import { useRaceInfos } from '../lib/raceCache';
 import { Link } from '../lib/router';
+import { visibleRaceBets } from '../lib/betDisplay';
 import type { Bet, Market, Page, Race, RaceTick, Venue } from '../lib/types';
 import { BetSlip, type SlipSelection } from '../race/BetSlip';
 import { ComboSlip } from '../components/ComboSlip';
@@ -150,7 +151,7 @@ export function RacePage({ id }: { id: string }) {
   const entrants = race.entrants ?? [];
   const winMarket = state.markets.find((m) => m.type === 'FINISH_POSITION' && m.params.position === 1);
   const racesForBets: Record<string, Race> = { ...otherRaces, [race.id]: race };
-  const visibleBets = state.myBets.filter((bet) => bet.status !== 'REJECTED');
+  const visibleBets = visibleRaceBets(state.myBets);
   const fallbackSection: Section = finished ? 'result' : race.status === 'LIVE' ? 'race' : 'markets';
   const activeSection = section ?? fallbackSection;
   const focusId =

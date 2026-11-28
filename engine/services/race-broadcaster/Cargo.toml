@@ -18,5 +18,8 @@ axum.workspace = true
 tracing.workspace = true
 opentelemetry.workspace = true
 
+[dev-dependencies]
+ars-prop.workspace = true
+
 [lints]
 workspace = true

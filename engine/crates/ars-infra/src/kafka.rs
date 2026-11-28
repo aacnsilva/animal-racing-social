@@ -102,16 +102,24 @@ impl std::fmt::Debug for Producer {
     }
 }
 
+pub const KAFKAJS_COMPATIBLE_PARTITIONER: &str = "murmur2_random";
+
+fn producer_config(brokers: &str, client_id: &str) -> ClientConfig {
+    let mut config = ClientConfig::new();
+    config
+        .set("bootstrap.servers", brokers)
+        .set("client.id", client_id)
+        .set("acks", "all")
+        .set("partitioner", KAFKAJS_COMPATIBLE_PARTITIONER)
+        .set("enable.idempotence", "true")
+        .set("linger.ms", "2")
+        .set("message.timeout.ms", "30000");
+    config
+}
+
 impl Producer {
     pub fn new(brokers: &str, client_id: &str) -> Res<Producer> {
-        let inner: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", brokers)
-            .set("client.id", client_id)
-            .set("acks", "all")
-            .set("partitioner", "murmur2_random")
-            .set("enable.idempotence", "true")
-            .set("linger.ms", "2")
-            .set("message.timeout.ms", "30000")
+        let inner: FutureProducer = producer_config(brokers, client_id)
             .create()
             .context("create kafka producer")?;
         Ok(Producer { inner })
@@ -240,6 +248,43 @@ mod tests {
     use opentelemetry_sdk::trace::SdkTracerProvider;
 
     use super::*;
+
+    #[test]
+    fn producers_partition_keys_like_kafkajs_be96551() {
+        ars_prop::check(
+            "every producer hashes keys with the Java murmur2 partitioner",
+            ars_prop::Config::cases(300),
+            |source| {
+                let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789-.:";
+                let brokers = source
+                    .vec(1, 4, |source| {
+                        format!(
+                            "{}:{}",
+                            source.ascii(1, 12, alphabet),
+                            source.u32_in(1, 65_535)
+                        )
+                    })
+                    .join(",");
+                (brokers, source.ascii(1, 24, alphabet))
+            },
+            |(brokers, client_id)| {
+                let config = producer_config(brokers, client_id);
+                ars_prop::ensure(
+                    config.get("partitioner") == Some(KAFKAJS_COMPATIBLE_PARTITIONER),
+                    || format!("producer {client_id} uses {:?}", config.get("partitioner")),
+                )?;
+                ars_prop::ensure(
+                    config.get("enable.idempotence") == Some("true")
+                        && config.get("acks") == Some("all"),
+                    || "producers must stay idempotent".into(),
+                )?;
+                ars_prop::ensure(
+                    config.get("bootstrap.servers") == Some(brokers.as_str()),
+                    || "brokers dropped".into(),
+                )
+            },
+        );
+    }
 
     #[test]
     fn trace_context_round_trips_through_kafka_headers() {

@@ -29,3 +29,11 @@ export function settledType(outcome: string): NotificationType {
   if (outcome === 'VOID') return 'BET_VOID';
   return 'BET_LOST';
 }
+
+export function raceStartingKey(raceId: string): string {
+  return `RACE_STARTING:${raceId}`;
+}
+
+export function raceStartingRecipients(bettors: readonly string[], alreadyAlerted: ReadonlySet<string>): string[] {
+  return [...new Set(bettors)].filter((userId) => !alreadyAlerted.has(userId));
+}

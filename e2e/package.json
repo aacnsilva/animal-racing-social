@@ -6,7 +6,8 @@
   "scripts": {
     "test": "playwright test",
     "typecheck": "tsc --noEmit -p .",
-    "report": "playwright show-report"
+    "report": "playwright show-report",
+    "test:unit": "node --test \"unit/**/*.test.ts\""
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",
