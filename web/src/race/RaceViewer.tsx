@@ -1,12 +1,24 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Spinner } from '../components/ui';
 import { fmtClock, fmtCountdown } from '../lib/format';
-import { readLocal, writeLocal } from '../lib/hooks';
+import { readLocal, useNow, writeLocal } from '../lib/hooks';
 import type { Entrant, Race, RaceTick, Venue } from '../lib/types';
 import { eventText, nameLookup, type Tone } from './events';
 import { LivePlayback, StaticPlayback, type FrameSource, type ReplayPlayback } from './playback';
 import type { CameraMode, RaceScene } from './scene';
 import type { FeedItem, RaceStream } from './stream';
+
+type SceneModule = { RaceScene: typeof RaceScene };
+
+let sceneModulePromise: Promise<SceneModule> | null = null;
+
+export function preloadRaceScene(): Promise<SceneModule> {
+  sceneModulePromise ??= import('./scene').catch((error) => {
+    sceneModulePromise = null;
+    throw error;
+  });
+  return sceneModulePromise;
+}
 
 const CAMERAS: { mode: CameraMode; label: string; short: string }[] = [
   { mode: 'follow', label: 'Follow', short: 'Follow' },
@@ -73,14 +85,28 @@ function ReplayBar({ replay, onExit }: { replay: ReplayPlayback; onExit: () => v
   );
 }
 
-export function RaceViewer({
+function CountdownOverlay({ startAt }: { startAt: string }) {
+  const now = useNow(1000);
+  const startsIn = Date.parse(startAt) - now;
+  return (
+    <div className="hud-center" style={{ placeItems: 'start center', paddingTop: 58 }}>
+      <div>
+        <div className="tiny" style={{ textTransform: 'uppercase', letterSpacing: '0.12em', opacity: 0.8 }}>
+          Off in
+        </div>
+        <div className="big">{startsIn > 0 ? fmtCountdown(startsIn) : 'Any moment'}</div>
+      </div>
+    </div>
+  );
+}
+
+function RaceViewerInner({
   race,
   venue,
   stream,
   replay,
   displayTick,
   feed,
-  now,
   replayLoading,
   onWatchReplay,
   onExitReplay,
@@ -93,7 +119,6 @@ export function RaceViewer({
   replay: ReplayPlayback | null;
   displayTick: RaceTick | null;
   feed: FeedItem[];
-  now: number;
   replayLoading: boolean;
   onWatchReplay: () => void;
   onExitReplay: () => void;
@@ -139,6 +164,10 @@ export function RaceViewer({
   });
 
   useEffect(() => {
+    void preloadRaceScene().catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
     const container = containerRef.current;
     if (!container || sceneKey === null) return undefined;
     let disposed = false;
@@ -146,7 +175,7 @@ export function RaceViewer({
     const build = async () => {
       let SceneClass: typeof RaceScene;
       try {
-        ({ RaceScene: SceneClass } = await import('./scene'));
+        ({ RaceScene: SceneClass } = await preloadRaceScene());
       } catch {
         setWebglError('The 3D viewer failed to load');
         return;
@@ -221,7 +250,6 @@ export function RaceViewer({
   const ticker = tickerSource.slice(-4);
 
   const preRace = race.status === 'SCHEDULED' || race.status === 'OPEN' || race.status === 'LOCKED';
-  const startsIn = Date.parse(race.startAt) - now;
   const lap = displayTick ? Math.min(displayTick.lap, race.laps) : preRace ? 0 : race.laps;
   const leaderDist = displayTick?.entrants.length ? Math.max(...displayTick.entrants.map((e) => e.dist)) : 0;
   const progress =
@@ -267,7 +295,7 @@ export function RaceViewer({
             </div>
             {!preRace && (
               <span className="hud-progress" aria-hidden>
-                <i style={{ width: `${(progress * 100).toFixed(1)}%` }} />
+                <i style={{ transform: `scaleX(${progress.toFixed(4)})` }} />
               </span>
             )}
           </div>
@@ -321,16 +349,7 @@ export function RaceViewer({
           {replay && <ReplayBar replay={replay} onExit={onExitReplay} />}
         </div>
       </div>
-      {preRace && !replay && (
-        <div className="hud-center" style={{ placeItems: 'start center', paddingTop: 58 }}>
-          <div>
-            <div className="tiny" style={{ textTransform: 'uppercase', letterSpacing: '0.12em', opacity: 0.8 }}>
-              Off in
-            </div>
-            <div className="big">{startsIn > 0 ? fmtCountdown(startsIn) : 'Any moment'}</div>
-          </div>
-        </div>
-      )}
+      {preRace && !replay && <CountdownOverlay startAt={race.startAt} />}
       {finished && !replay && (
         <div className="hud-center" style={hasLiveTick ? { placeItems: 'end center', paddingBottom: 60 } : undefined}>
           <div className="stack" style={{ gap: 8, alignItems: 'center' }}>
@@ -344,6 +363,8 @@ export function RaceViewer({
     </div>
   );
 }
+
+export const RaceViewer = memo(RaceViewerInner);
 
 export function useReplayTick(replay: ReplayPlayback | null): RaceTick | null {
   return useSyncExternalStore(replay ? (listener) => replay.subscribe(listener) : noopSubscribe, () =>

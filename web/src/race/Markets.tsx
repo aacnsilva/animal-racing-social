@@ -46,21 +46,28 @@ function PriceButton({
     ) {
       const up = price > previous.current;
       element.dataset.move = up ? 'up' : 'down';
-      element.animate(
+      const anim = element.animate(
         [
           {
-            boxShadow: `inset 0 0 0 2px ${up ? '#2ee59d' : '#ff6a3d'}, 0 0 18px ${up ? 'rgba(46, 229, 157, 0.45)' : 'rgba(255, 106, 61, 0.45)'}`,
-            backgroundColor: up ? 'rgba(46, 229, 157, 0.28)' : 'rgba(255, 106, 61, 0.28)',
+            transform: 'scale(1.04)',
+            opacity: 0.82,
+            borderColor: up ? '#2ee59d' : '#ff6a3d',
           },
-          { boxShadow: 'inset 0 0 0 2px rgba(0, 0, 0, 0), 0 0 0 rgba(0, 0, 0, 0)' },
+          {
+            transform: 'scale(1)',
+            opacity: 1,
+          },
         ],
-        { duration: 1100, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
+        { duration: 600, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
       );
       const timer = window.setTimeout(() => {
         delete element.dataset.move;
       }, 2600);
       previous.current = price;
-      return () => window.clearTimeout(timer);
+      return () => {
+        anim?.cancel?.();
+        window.clearTimeout(timer);
+      };
     }
     previous.current = price;
     return undefined;
@@ -139,7 +146,7 @@ function MarketCardInner({
                   <span
                     className="sel-prob"
                     aria-hidden
-                    style={{ width: `${Math.max(2, Math.min(100, chance * 100)).toFixed(1)}%` }}
+                    style={{ transform: `scaleX(${(Math.max(2, Math.min(100, chance * 100)) / 100).toFixed(3)})` }}
                   />
                 )}
                 <Lane lane={entrant.lane} small />
@@ -322,7 +329,7 @@ const GROUPS: { title: string; types: Market['type'][] }[] = [
   { title: 'Tricast', types: ['TRICAST'] },
 ];
 
-export function MarketsPanel({
+function MarketsPanelInner({
   race,
   markets,
   bettingOpen,
@@ -382,7 +389,7 @@ export function MarketsPanel({
                     market={market}
                     entrants={entrants}
                     bettingOpen={bettingOpen}
-                    selected={selected}
+                    selected={selected?.marketId === market.id ? selected : null}
                     onPick={onPick}
                   />
                 ))}
@@ -394,3 +401,14 @@ export function MarketsPanel({
     </Panel>
   );
 }
+
+export const MarketsPanel = memo(
+  MarketsPanelInner,
+  (prev, next) =>
+    prev.markets === next.markets &&
+    prev.bettingOpen === next.bettingOpen &&
+    prev.selected === next.selected &&
+    prev.onPick === next.onPick &&
+    prev.race.status === next.race.status &&
+    prev.race.entrants === next.race.entrants,
+);

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { RaceStatus } from '../components/ui';
 import {
   CLASS_LABEL,
@@ -10,6 +10,7 @@ import {
   SPECIES_ICON,
   titleCase,
 } from '../lib/format';
+import { useNow } from '../lib/hooks';
 import { Link } from '../lib/router';
 import type { Race, Venue } from '../lib/types';
 import type { Connection } from './stream';
@@ -40,21 +41,37 @@ const CONNECTION_LABEL: Record<Connection, string> = {
   reconnecting: 'Reconnecting',
 };
 
-export function RaceHeader({
-  race,
-  venue,
-  connection,
-  now,
-}: {
-  race: Race;
-  venue: Venue | null;
-  connection: Connection;
-  now: number;
-}) {
+function ActiveRaceClocks({ race }: { race: Race }) {
+  const now = useNow(1000);
   const closesIn = Date.parse(race.bettingClosesAt) - now;
   const startsIn = Date.parse(race.startAt) - now;
   const started = race.startedAt ? Date.parse(race.startedAt) : Date.parse(race.startAt);
   const preRace = race.status === 'SCHEDULED' || race.status === 'OPEN' || race.status === 'LOCKED';
+  return (
+    <>
+      <div className="clock">
+        <div className="label">Betting closes</div>
+        <div className="value">
+          {closesIn > 0 && preRace ? fmtCountdown(closesIn) : race.status === 'LIVE' ? 'In-running' : 'Closed'}
+        </div>
+        <div className="tiny muted">{fmtTime(race.bettingClosesAt)}</div>
+      </div>
+      <div className="clock">
+        <div className="label">{preRace ? 'Starts in' : 'Running'}</div>
+        <div className="value">
+          {preRace ? (startsIn > 0 ? fmtCountdown(startsIn) : 'Any moment') : fmtClock(now - started)}
+        </div>
+        <div className="tiny muted">
+          {race.status === 'LIVE' && race.currentLap
+            ? `Lap ${Math.min(race.currentLap, race.laps)} of ${race.laps}`
+            : `Off ${fmtTime(race.startAt)}`}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function RaceHeaderInner({ race, venue, connection }: { race: Race; venue: Venue | null; connection: Connection }) {
   const finished = race.status === 'FINISHED' || race.status === 'SETTLED';
   return (
     <section
@@ -93,35 +110,25 @@ export function RaceHeader({
             <div className="label">Cancelled</div>
             <div className="value">{race.cancelledReason ?? 'Void'}</div>
           </div>
-        ) : (
+        ) : finished ? (
           <>
             <div className="clock">
               <div className="label">Betting closes</div>
-              <div className="value">
-                {closesIn > 0 && preRace ? fmtCountdown(closesIn) : race.status === 'LIVE' ? 'In-running' : 'Closed'}
-              </div>
+              <div className="value">Closed</div>
               <div className="tiny muted">{fmtTime(race.bettingClosesAt)}</div>
             </div>
             <div className="clock">
-              <div className="label">{preRace ? 'Starts in' : finished ? 'Finished' : 'Running'}</div>
-              <div className="value">
-                {preRace
-                  ? startsIn > 0
-                    ? fmtCountdown(startsIn)
-                    : 'Any moment'
-                  : finished
-                    ? fmtTime(race.finishedAt)
-                    : fmtClock(now - started)}
-              </div>
-              <div className="tiny muted">
-                {race.status === 'LIVE' && race.currentLap
-                  ? `Lap ${Math.min(race.currentLap, race.laps)} of ${race.laps}`
-                  : `Off ${fmtTime(race.startAt)}`}
-              </div>
+              <div className="label">Finished</div>
+              <div className="value">{fmtTime(race.finishedAt)}</div>
+              <div className="tiny muted">Off {fmtTime(race.startAt)}</div>
             </div>
           </>
+        ) : (
+          <ActiveRaceClocks race={race} />
         )}
       </div>
     </section>
   );
 }
+
+export const RaceHeader = memo(RaceHeaderInner);

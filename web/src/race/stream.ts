@@ -54,6 +54,7 @@ function sortMarkets(markets: Market[]): Market[] {
 
 const BACKOFF = [500, 1000, 2000, 5000];
 const FEED_LIMIT = 80;
+const BATCH_FLUSH_MS = 100;
 
 export class RaceStream {
   readonly raceId: string;
@@ -62,6 +63,8 @@ export class RaceStream {
   private attempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private watchdog: ReturnType<typeof setInterval> | undefined;
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private dirty = false;
   private lastEventAt = 0;
   private stopped = false;
   private feedSeq = 0;
@@ -96,9 +99,26 @@ export class RaceStream {
     return () => this.tickListeners.delete(listener);
   }
 
-  private set(patch: Partial<RaceStreamState>): void {
-    this.state = { ...this.state, ...patch };
+  private flush = (): void => {
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (!this.dirty) return;
+    this.dirty = false;
     for (const listener of this.listeners) listener();
+  };
+
+  private set(patch: Partial<RaceStreamState>, batch = false): void {
+    this.state = { ...this.state, ...patch };
+    this.dirty = true;
+    if (!batch) {
+      this.flush();
+      return;
+    }
+    if (this.flushTimer === undefined) {
+      this.flushTimer = setTimeout(this.flush, BATCH_FLUSH_MS);
+    }
   }
 
   seed(race: Race, markets: Market[] | null, myBets: Bet[] | null): void {
@@ -108,6 +128,11 @@ export class RaceStream {
       markets: markets ? sortMarkets(markets) : this.state.markets,
       myBets: myBets ?? this.state.myBets,
     });
+  }
+
+  seedBets(myBets: Bet[]): void {
+    if (this.state.snapshotSeq > 0 || this.state.myBets.length > 0) return;
+    this.set({ myBets });
   }
 
   mergeRace(race: Race): void {
@@ -139,6 +164,9 @@ export class RaceStream {
   stop(): void {
     this.stopped = true;
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    this.dirty = false;
     clearInterval(this.watchdog);
     this.es?.close();
     this.es = null;
@@ -178,7 +206,7 @@ export class RaceStream {
     on('race.lap', (data) => this.set({ lastLap: data }));
     on('market.opened', (data) => this.onMarketOpened(data));
     on('market.price', (data) => this.onPrice(data));
-    on('market.suspended', (data) => this.patchMarket(data.marketId, { status: 'SUSPENDED' }));
+    on('market.suspended', (data) => this.patchMarket(data.marketId, { status: 'SUSPENDED' }, true));
     on('market.resumed', (data) =>
       this.patchMarket(
         data.marketId,
@@ -188,23 +216,31 @@ export class RaceStream {
               priceVersion: Math.max(data.priceVersion, this.marketById(data.marketId)?.priceVersion ?? 0),
             }
           : { status: 'OPEN' },
+        true,
       ),
     );
-    on('market.closed', (data) => this.patchMarket(data.marketId, { status: 'CLOSED' }));
+    on('market.closed', (data) => this.patchMarket(data.marketId, { status: 'CLOSED' }, true));
     on('market.resulted', (data) => {
-      this.patchMarket(data.marketId, {
-        status: 'RESULTED',
-        result: { winning: data.winning ?? [], order: data.order ?? [] },
-      });
-      this.set({ resultVersion: this.state.resultVersion + 1 });
+      const markets = this.marketById(data.marketId)
+        ? this.state.markets.map((market) =>
+            market.id === data.marketId
+              ? {
+                  ...market,
+                  status: 'RESULTED' as const,
+                  result: { winning: data.winning ?? [], order: data.order ?? [] },
+                }
+              : market,
+          )
+        : this.state.markets;
+      this.set({ markets, resultVersion: this.state.resultVersion + 1 }, true);
     });
-    on('market.voided', (data) => this.patchMarket(data.marketId, { status: 'VOID' }));
+    on('market.voided', (data) => this.patchMarket(data.marketId, { status: 'VOID' }, true));
     on('bet.updated', (bet) => {
       this.upsertBet(bet);
       publishBet(bet);
     });
     on('cashout.updated', (data) => {
-      this.set({ cashouts: { ...this.state.cashouts, [data.betId]: { ...data, at: Date.now() } } });
+      this.set({ cashouts: { ...this.state.cashouts, [data.betId]: { ...data, at: Date.now() } } }, true);
     });
     on('notification', (data) => {
       if (typeof data.unreadCount === 'number') unreadStore.set(data.unreadCount);
@@ -293,16 +329,23 @@ export class RaceStream {
   private onPrice(data: StreamEvents['market.price']): void {
     const market = this.marketById(data.marketId);
     if (!market || data.priceVersion < market.priceVersion) return;
-    this.patchMarket(data.marketId, {
-      priceVersion: data.priceVersion,
-      selections: data.selections ?? market.selections,
-    });
+    this.patchMarket(
+      data.marketId,
+      {
+        priceVersion: data.priceVersion,
+        selections: data.selections ?? market.selections,
+      },
+      true,
+    );
   }
 
-  private patchMarket(marketId: string, patch: Partial<Market>): void {
+  private patchMarket(marketId: string, patch: Partial<Market>, batch = false): void {
     if (!this.marketById(marketId)) return;
-    this.set({
-      markets: this.state.markets.map((market) => (market.id === marketId ? { ...market, ...patch } : market)),
-    });
+    this.set(
+      {
+        markets: this.state.markets.map((market) => (market.id === marketId ? { ...market, ...patch } : market)),
+      },
+      batch,
+    );
   }
 }
