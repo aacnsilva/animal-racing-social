@@ -222,7 +222,7 @@ export function BetCard({
   const dead = isDeadBet(bet.status);
   return (
     <div
-      className={`bet-card${dead ? ' lost' : ''}`}
+      className={`bet-card${dead ? ' lost' : ''}${bet.type === 'COMBO' ? ' combo-ticket' : ''}`}
       data-testid="my-bet"
       data-bet-id={bet.id}
       data-bet-status={bet.status}

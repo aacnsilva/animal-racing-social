@@ -223,6 +223,13 @@ export function RaceViewer({
   const preRace = race.status === 'SCHEDULED' || race.status === 'OPEN' || race.status === 'LOCKED';
   const startsIn = Date.parse(race.startAt) - now;
   const lap = displayTick ? Math.min(displayTick.lap, race.laps) : preRace ? 0 : race.laps;
+  const leaderDist = displayTick?.entrants.length ? Math.max(...displayTick.entrants.map((e) => e.dist)) : 0;
+  const progress =
+    totalLength > 0 && displayTick
+      ? Math.max(0, Math.min(1, leaderDist / totalLength))
+      : finished
+        ? 1
+        : Math.max(0, Math.min(1, (lap - 1) / Math.max(1, race.laps)));
 
   return (
     <div className="viewer" data-testid="race-viewer" ref={containerRef}>
@@ -246,22 +253,21 @@ export function RaceViewer({
       )}
       <div className="hud">
         <div className="hud-top">
-          <div className="hud-pill">
-            {preRace ? (
-              <span>Parade ring</span>
-            ) : (
-              <span className="lap">
-                Lap {lap}/{race.laps}
-              </span>
-            )}
-            {replay && (
-              <span className="chip gold" style={{ marginLeft: 8 }}>
-                Replay
-              </span>
-            )}
-            {!replay && race.status === 'LIVE' && (
-              <span className="status status-LIVE" style={{ marginLeft: 8 }}>
-                LIVE
+          <div className="hud-pill hud-telemetry">
+            <div className="hud-tele-row">
+              {preRace ? (
+                <span className="hud-label">Parade ring</span>
+              ) : (
+                <span className="lap">
+                  <small>Lap</small> {lap}/{race.laps}
+                </span>
+              )}
+              {replay && <span className="chip gold">Replay</span>}
+              {!replay && race.status === 'LIVE' && <span className="status status-LIVE">LIVE</span>}
+            </div>
+            {!preRace && (
+              <span className="hud-progress" aria-hidden>
+                <i style={{ width: `${(progress * 100).toFixed(1)}%` }} />
               </span>
             )}
           </div>
@@ -271,7 +277,9 @@ export function RaceViewer({
                 {CAMERAS.map((camera) => (
                   <button
                     key={camera.mode}
+                    type="button"
                     className={mode === camera.mode ? 'active' : ''}
+                    aria-pressed={mode === camera.mode}
                     onClick={() => setMode(camera.mode)}
                     aria-label={camera.label}
                     title={camera.label}

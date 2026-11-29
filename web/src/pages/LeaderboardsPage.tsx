@@ -71,7 +71,7 @@ export function LeaderboardsPage() {
         )}
       </div>
       {me && (
-        <div className="card row wrap">
+        <div className="card row wrap me-rank">
           <Avatar name={me.displayName} url={me.avatarUrl} frame={me.frame} />
           <b>You</b>
           <span className="muted">rank</span>
@@ -103,7 +103,7 @@ export function LeaderboardsPage() {
                 {list.data.items.map((entry) => (
                   <tr
                     key={entry.userId}
-                    className={entry.userId === session.user?.userId ? 'me' : ''}
+                    className={`${entry.userId === session.user?.userId ? 'me' : ''}${entry.rank <= 3 ? ` podium-row rank-${entry.rank}` : ''}`}
                     data-testid="leaderboard-row"
                     data-rank={entry.rank}
                     data-user-id={entry.userId}

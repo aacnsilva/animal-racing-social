@@ -121,6 +121,36 @@ function rowsFor(race: Race, tick: RaceTick | null, gapMode: GapMode, winMarket?
     }));
 }
 
+type Delta = { change: number; tick: number };
+type DeltaMemo = { tick: number; positions: Map<string, number>; deltas: Map<string, Delta> };
+
+const DELTA_HOLD_MS = 4000;
+
+function usePositionDeltas(tick: RaceTick | null, tickMs: number): Map<string, number> {
+  const [memo, setMemo] = useState<DeltaMemo>(() => ({ tick: -1, positions: new Map(), deltas: new Map() }));
+  const hold = Math.max(1, Math.round(DELTA_HOLD_MS / Math.max(1, tickMs)));
+  const current = tick?.tick ?? -1;
+  if (tick && current !== memo.tick) {
+    const positions = new Map(tick.entrants.map((entry) => [entry.id, entry.pos]));
+    const deltas = current < memo.tick ? new Map<string, Delta>() : new Map(memo.deltas);
+    if (current > memo.tick) {
+      for (const [id, pos] of positions) {
+        const before = memo.positions.get(id);
+        if (before === undefined || before === pos) continue;
+        const prior = deltas.get(id);
+        const carried = prior && current - prior.tick <= hold ? prior.change : 0;
+        deltas.set(id, { change: carried + before - pos, tick: current });
+      }
+    }
+    setMemo({ tick: current, positions, deltas });
+  }
+  const visible = new Map<string, number>();
+  for (const [id, delta] of memo.deltas) {
+    if (delta.change !== 0 && current >= delta.tick && current - delta.tick <= hold) visible.set(id, delta.change);
+  }
+  return visible;
+}
+
 export function Standings({
   race,
   tick,
@@ -144,6 +174,7 @@ export function Standings({
     writeLocal(GAP_MODE_KEY, mode);
   };
   const rows = rowsFor(race, tick, gapMode, winMarket);
+  const deltas = usePositionDeltas(tick, race.tickMs);
   const showGapToggle = Boolean(tick?.entrants.length);
   return (
     <section className="card standings-panel">
@@ -168,55 +199,70 @@ export function Standings({
         />
       )}
       <div className="standings" data-testid="standings">
-        {rows.map((row) => (
-          <button
-            type="button"
-            key={row.id}
-            className={`standing-row${row.pos === 1 ? ' p1' : ''}${focusId === row.id ? ' focused' : ''}`}
-            aria-pressed={focusId === row.id}
-            title={focusId === row.id ? 'Following on camera (click to follow the leader)' : 'Follow on camera'}
-            onClick={() => onFocus?.(focusId === row.id ? null : row.id)}
-            disabled={!onFocus}
-            data-testid="standing-row"
-            data-entrant-id={row.id}
-            data-pos={row.pos ?? ''}
-          >
-            <span className="pos">{row.pos ?? '–'}</span>
-            <Lane lane={row.lane} small />
-            <span style={{ minWidth: 0 }}>
-              <span className="name" style={{ display: 'block' }}>
-                {row.name}
+        {rows.map((row) => {
+          const delta = deltas.get(row.id) ?? 0;
+          return (
+            <button
+              type="button"
+              key={row.id}
+              className={`standing-row${row.pos !== null && row.pos <= 3 ? ` p${row.pos}` : ''}${focusId === row.id ? ' focused' : ''}${delta > 0 ? ' gained' : delta < 0 ? ' lost' : ''}`}
+              aria-pressed={focusId === row.id}
+              title={focusId === row.id ? 'Following on camera (click to follow the leader)' : 'Follow on camera'}
+              onClick={() => onFocus?.(focusId === row.id ? null : row.id)}
+              disabled={!onFocus}
+              data-testid="standing-row"
+              data-entrant-id={row.id}
+              data-pos={row.pos ?? ''}
+            >
+              <span className="pos">
+                {row.pos ?? '–'}
+                {delta !== 0 && (
+                  <span
+                    className={`pos-delta ${delta > 0 ? 'up' : 'down'}`}
+                    data-testid="standing-delta"
+                    aria-label={`${delta > 0 ? 'Up' : 'Down'} ${Math.abs(delta)}`}
+                  >
+                    {delta > 0 ? '▲' : '▼'}
+                    {Math.abs(delta)}
+                  </span>
+                )}
               </span>
-              {row.stamina !== null && (
-                <span className="standing-meta" title={`Stamina ${Math.round(row.stamina)}%`}>
-                  <span className="stamina" aria-hidden="true">
-                    <i
-                      style={{
-                        width: `${Math.max(0, Math.min(100, row.stamina))}%`,
-                        background: row.stamina < 25 ? 'var(--warn)' : undefined,
-                      }}
-                    />
-                  </span>
-                  <span className="stamina-pct" data-testid="standing-stamina">
-                    {Math.round(row.stamina)}%
-                  </span>
+              <Lane lane={row.lane} small />
+              <span style={{ minWidth: 0 }}>
+                <span className="name" style={{ display: 'block' }}>
+                  {row.name}
                 </span>
-              )}
-            </span>
-            <span className="extra">
-              {row.extra}
-              {row.fading && (
-                <span
-                  className="fade-tag"
-                  data-testid="standing-fading"
-                  title="The live odds expect a runner behind to pass: it has less left to give than its lead suggests."
-                >
-                  ▼ fading
-                </span>
-              )}
-            </span>
-          </button>
-        ))}
+                {row.stamina !== null && (
+                  <span className="standing-meta" title={`Stamina ${Math.round(row.stamina)}%`}>
+                    <span className="stamina" aria-hidden="true">
+                      <i
+                        style={{
+                          width: `${Math.max(0, Math.min(100, row.stamina))}%`,
+                          background: row.stamina < 25 ? 'var(--warn)' : undefined,
+                        }}
+                      />
+                    </span>
+                    <span className="stamina-pct" data-testid="standing-stamina">
+                      {Math.round(row.stamina)}%
+                    </span>
+                  </span>
+                )}
+              </span>
+              <span className="extra">
+                {row.extra}
+                {row.fading && (
+                  <span
+                    className="fade-tag"
+                    data-testid="standing-fading"
+                    title="The live odds expect a runner behind to pass: it has less left to give than its lead suggests."
+                  >
+                    ▼ fading
+                  </span>
+                )}
+              </span>
+            </button>
+          );
+        })}
       </div>
     </section>
   );

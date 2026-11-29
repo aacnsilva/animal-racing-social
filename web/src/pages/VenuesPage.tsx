@@ -52,6 +52,8 @@ export function VenuesPage() {
                   className="card venue-card"
                   data-testid="venue-card"
                   data-venue-id={venue.id}
+                  data-surface={venue.surface}
+                  data-habitat={venue.habitat}
                 >
                   <TrackMap venue={venue} mini />
                   <div className="row">

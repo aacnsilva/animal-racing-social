@@ -182,15 +182,17 @@ export function StatTile({
   label,
   value,
   note,
+  className,
   children,
 }: {
   label: string;
   value?: ReactNode;
   note?: ReactNode;
+  className?: string;
   children?: ReactNode;
 }) {
   return (
-    <div className="stat-tile">
+    <div className={className ? `stat-tile ${className}` : 'stat-tile'}>
       <div className="label">{label}</div>
       {value !== undefined && <div className="value">{value}</div>}
       {note && <div className="tiny muted">{note}</div>}
@@ -444,21 +446,25 @@ export function Logo() {
     <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden>
       <defs>
         <linearGradient id="lg" x1="0" x2="1" y1="0" y2="1">
-          <stop offset="0" stopColor="#f4b740" />
-          <stop offset="1" stopColor="#e76f51" />
+          <stop offset="0" stopColor="#ffc53d" />
+          <stop offset="1" stopColor="#ff4d2e" />
         </linearGradient>
+        <pattern id="lg-check" width="4" height="4" patternUnits="userSpaceOnUse">
+          <rect width="2" height="2" fill="#f4f6f8" />
+          <rect x="2" y="2" width="2" height="2" fill="#f4f6f8" />
+        </pattern>
       </defs>
-      <rect x="2" y="2" width="36" height="36" rx="10" fill="#122a20" stroke="#2f473d" />
-      <path d="M8 27c4-10 10-15 24-15" stroke="url(#lg)" strokeWidth="4" fill="none" strokeLinecap="round" />
+      <rect x="2" y="2" width="36" height="36" rx="7" fill="#0d1116" stroke="#2c3440" />
+      <rect x="27" y="5" width="8" height="8" rx="1" fill="url(#lg-check)" opacity="0.9" />
+      <path d="M7 28c4-10 10-15 24-15" stroke="url(#lg)" strokeWidth="4.2" fill="none" strokeLinecap="round" />
       <path
-        d="M8 32c5-7 11-10 24-10"
-        stroke="#3ddc97"
-        strokeWidth="2.5"
+        d="M7 33c5-7 11-10 24-10"
+        stroke="#2ee59d"
+        strokeWidth="2.4"
         fill="none"
         strokeLinecap="round"
-        opacity="0.8"
+        opacity="0.85"
       />
-      <circle cx="31" cy="12" r="3.2" fill="#fff" />
     </svg>
   );
 }
