@@ -148,6 +148,14 @@ impl PreparedRace {
     pub(crate) fn hidden_model(&self) -> &HiddenModel {
         self.hidden_model.get_or_init(|| HiddenModel::build(self))
     }
+
+    pub fn warm_hidden_model(&self) {
+        self.hidden_model();
+    }
+
+    pub fn hidden_model_ready(&self) -> bool {
+        self.hidden_model.get().is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

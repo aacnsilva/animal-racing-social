@@ -24,8 +24,10 @@ export type LiveState = {
   events: Record<string, unknown>[];
 };
 
+export const liveStateKey = (raceId: string) => `race:${raceId}:state`;
+
 export function liveState(redis: Redis, raceId: string): Promise<LiveState | null> {
-  return getJson<LiveState>(redis, `race:${raceId}:state`);
+  return getJson<LiveState>(redis, liveStateKey(raceId));
 }
 
 export async function liveTick(redis: Redis, raceId: string): Promise<number | null> {

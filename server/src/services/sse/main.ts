@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import type { Envelope } from '../../gen/ars/v1/events.ts';
 import { sha256 } from '../../lib/crypto.ts';
-import { many, one, type Pool } from '../../lib/db.ts';
+import { many, one, type Pool, type Queryable } from '../../lib/db.ts';
 import { found, pathId, Router } from '../../lib/http.ts';
 import { runConsumer, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { errorFields, log } from '../../lib/log.ts';
@@ -11,7 +11,7 @@ import { instruments } from '../../lib/instruments.ts';
 import { bootstrap, dispatch, type Handlers } from '../../lib/runtime.ts';
 import { gauge } from '../../lib/telemetry.ts';
 import { betsOnRace, loadBet } from '../../read/bets.ts';
-import { issueQuote, loadLegs } from '../../read/cashout.ts';
+import { issueQuoteFrom, prefetchSource, type LegRow } from '../../read/cashout.ts';
 import { loadMarket, marketsForRace } from '../../read/markets.ts';
 import { liveState, loadRace } from '../../read/races.ts';
 
@@ -81,9 +81,38 @@ export class Fanout {
   }
 }
 
+type CashoutRun = { pending: boolean; done: Promise<void> };
+
+type OpenBet = { userId: string; betId: string; stake: number; legs: LegRow[] };
+
+export async function openBetsOnRace(db: Queryable, userIds: readonly string[], raceId: string): Promise<OpenBet[]> {
+  const rows = await many<LegRow & { user_id: string; bet_id: string; stake: number | string }>(
+    db,
+    `SELECT l.*, b.stake FROM betting.bets b JOIN betting.bet_legs l USING (user_id, bet_id)
+     WHERE b.user_id = ANY($1::bigint[]) AND b.status = 'ACCEPTED'
+       AND EXISTS (SELECT 1 FROM betting.bet_legs x WHERE x.user_id = b.user_id AND x.bet_id = b.bet_id AND x.race_id = $2)
+     ORDER BY l.user_id, l.bet_id, l.leg_no`,
+    [userIds, raceId],
+  );
+  const bets = new Map<string, OpenBet>();
+  for (const { stake, ...leg } of rows) {
+    const key = `${leg.user_id}:${leg.bet_id}`;
+    const bet = bets.get(key) ?? {
+      userId: leg.user_id,
+      betId: leg.bet_id,
+      stake: Number(stake),
+      legs: [],
+    };
+    bet.legs.push(leg);
+    bets.set(key, bet);
+  }
+  return [...bets.values()];
+}
+
 export class Gateway extends Fanout {
   pool: Pool;
   redis: Redis;
+  cashoutRuns = new Map<string, CashoutRun>();
 
   constructor(pool: Pool, redis: Redis) {
     super();
@@ -125,31 +154,60 @@ export class Gateway extends Fanout {
 
   async pushCashouts(raceId: string): Promise<void> {
     const now = Date.now();
+    const due = new Map<string, Connection[]>();
     for (const connection of this.byRace.get(raceId) ?? []) {
       if (!connection.userId || now - connection.lastCashout < 1000) continue;
       connection.lastCashout = now;
-      const bets = await many(
-        this.pool,
-        `SELECT DISTINCT b.bet_id, b.stake FROM betting.bets b JOIN betting.bet_legs l USING (user_id, bet_id)
-         WHERE b.user_id = $1 AND b.status = 'ACCEPTED' AND l.race_id = $2`,
-        [connection.userId, raceId],
-      );
-      for (const bet of bets) {
-        const result = await issueQuote(
-          this.redis,
-          this.pool,
-          { userId: connection.userId, betId: bet.bet_id, stake: Number(bet.stake) },
-          await loadLegs(this.pool, connection.userId, bet.bet_id),
-        );
-        if (result.ok) {
+      due.set(connection.userId, [...(due.get(connection.userId) ?? []), connection]);
+    }
+    if (due.size === 0) return;
+    const bets = await openBetsOnRace(this.pool, [...due.keys()], raceId);
+    if (bets.length === 0) return;
+    const source = await prefetchSource(
+      this.redis,
+      this.pool,
+      bets.map((bet) => bet.legs),
+    );
+    await Promise.all(
+      bets.map(async (bet) => {
+        const result = await issueQuoteFrom(this.redis, source, bet, bet.legs);
+        if (!result.ok) return;
+        for (const connection of due.get(bet.userId) ?? [])
           this.send(connection, 'cashout.updated', {
-            betId: bet.bet_id,
+            betId: bet.betId,
             amount: result.quote.amount,
             quoteId: result.quote.quoteId,
             expiresAtTick: result.quote.expiresAtTick,
           });
-        }
-      }
+      }),
+    );
+  }
+
+  scheduleCashouts(raceId: string): void {
+    const run = this.cashoutRuns.get(raceId);
+    if (run) {
+      run.pending = true;
+      return;
+    }
+    const next: CashoutRun = { pending: false, done: Promise.resolve() };
+    this.cashoutRuns.set(raceId, next);
+    next.done = this.drainCashouts(raceId, next);
+  }
+
+  async cashoutsIdle(): Promise<void> {
+    while (this.cashoutRuns.size > 0) await Promise.all([...this.cashoutRuns.values()].map((run) => run.done));
+  }
+
+  async drainCashouts(raceId: string, run: CashoutRun): Promise<void> {
+    try {
+      do {
+        run.pending = false;
+        await this.pushCashouts(raceId).catch((error: unknown) =>
+          log.warn('sse cash-out quotes failed', { raceId, ...errorFields(error) }),
+        );
+      } while (run.pending);
+    } finally {
+      this.cashoutRuns.delete(raceId);
     }
   }
 
@@ -201,7 +259,7 @@ export class Gateway extends Fanout {
       priceUpdated: async ({ raceId, marketId, priceVersion, tick, selections }) => {
         if (!this.watching(raceId)) return;
         this.broadcast(raceId, 'market.price', { marketId, priceVersion, tick, selections });
-        await this.pushCashouts(raceId);
+        this.scheduleCashouts(raceId);
       },
       marketSuspended: this.relay('market.suspended', ({ marketId, tick, reason }) => ({ marketId, tick, reason })),
       marketResumed: this.relay('market.resumed', ({ marketId, tick, priceVersion }) => ({

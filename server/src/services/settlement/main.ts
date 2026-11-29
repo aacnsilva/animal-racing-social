@@ -1,15 +1,15 @@
-import { many, one, tx } from '../../lib/db.ts';
+import { many, one, tx, type Client, type Pool } from '../../lib/db.ts';
 import { entrantKey } from '../../lib/ids.ts';
 import { payload, Topics } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
-import { enqueue } from '../../lib/outbox.ts';
+import { enqueueMany, type OutboxMessage } from '../../lib/outbox.ts';
 import { instruments } from '../../lib/instruments.ts';
 import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { activeSpan, gauge } from '../../lib/telemetry.ts';
 import { legWins, type MarketType } from '../../domain/markets.ts';
 import { singleOutcome } from '../../domain/settlement.ts';
 
-type OpenLeg = {
+export type OpenLeg = {
   user_id: string;
   bet_id: string;
   leg_no: number;
@@ -34,11 +34,105 @@ export function recordSettled(betType: 'SINGLE' | 'COMBO', outcome: string, payo
     instruments.pointsReturned().add(payout, { bet_type: betType, kind: outcome === 'VOID' ? 'refund' : 'payout' });
 }
 
-async function settleMarket(
-  runtime: Runtime,
+export const SETTLE_CHUNK = 500;
+
+type Outcome = 'WON' | 'LOST' | 'VOID';
+type SettledSingle = { betType: 'SINGLE'; outcome: string; payout: number };
+
+const legKey = (userId: string, betId: string, legNo: number) => `${userId}:${betId}:${legNo}`;
+
+async function settleChunk(
+  client: Client,
   marketId: string,
-  decide: (leg: OpenLeg) => 'WON' | 'LOST' | 'VOID',
-): Promise<void> {
+  legs: readonly OpenLeg[],
+  outcomes: readonly Outcome[],
+): Promise<SettledSingle[]> {
+  const updated = await client.query<{ user_id: string; bet_id: string; leg_no: number }>(
+    `UPDATE betting.bet_legs l SET status = u.status, settled_at = now()
+     FROM unnest($1::bigint[], $2::bigint[], $3::smallint[], $4::text[]) AS u(user_id, bet_id, leg_no, status)
+     WHERE l.user_id = u.user_id AND l.bet_id = u.bet_id AND l.leg_no = u.leg_no AND l.status = 'OPEN'
+     RETURNING l.user_id, l.bet_id, l.leg_no`,
+    [legs.map((leg) => leg.user_id), legs.map((leg) => leg.bet_id), legs.map((leg) => leg.leg_no), outcomes],
+  );
+  const changed = new Set(updated.rows.map((row) => legKey(row.user_id, row.bet_id, row.leg_no)));
+  const accepted = legs
+    .map((leg, index) => ({ leg, outcome: outcomes[index] }))
+    .filter(({ leg }) => leg.bet_status === 'ACCEPTED' && changed.has(legKey(leg.user_id, leg.bet_id, leg.leg_no)));
+  const singles = accepted
+    .filter(({ leg }) => leg.bet_type !== 'COMBO')
+    .map(({ leg, outcome }) => ({
+      leg,
+      result: singleOutcome(Number(leg.stake), leg.locked_price ?? leg.accepted_price, outcome),
+    }));
+  const paid = new Set<string>();
+  if (singles.length > 0) {
+    const bets = await client.query<{ user_id: string; bet_id: string }>(
+      `UPDATE betting.bets b SET status = u.status, payout = u.payout, settled_at = now()
+       FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::bigint[]) AS u(user_id, bet_id, status, payout)
+       WHERE b.user_id = u.user_id AND b.bet_id = u.bet_id AND b.status = 'ACCEPTED'
+       RETURNING b.user_id, b.bet_id`,
+      [
+        singles.map(({ leg }) => leg.user_id),
+        singles.map(({ leg }) => leg.bet_id),
+        singles.map(({ result }) => result.status),
+        singles.map(({ result }) => result.payout),
+      ],
+    );
+    for (const row of bets.rows) paid.add(`${row.user_id}:${row.bet_id}`);
+  }
+  const results = new Map(singles.map(({ leg, result }) => [`${leg.user_id}:${leg.bet_id}`, result]));
+  const messages: OutboxMessage[] = [];
+  const settled: SettledSingle[] = [];
+  for (const { leg, outcome } of accepted) {
+    if (leg.bet_type === 'COMBO') {
+      messages.push({
+        topic: Topics.betEvents,
+        key: leg.bet_id,
+        body: payload('legSettled', { betId: leg.bet_id, legNo: leg.leg_no, marketId, outcome, userId: leg.user_id }),
+      });
+      continue;
+    }
+    const key = `${leg.user_id}:${leg.bet_id}`;
+    const result = results.get(key)!;
+    if (!paid.has(key)) continue;
+    messages.push({
+      topic: Topics.betEvents,
+      key: leg.user_id,
+      body: payload('betSettled', {
+        betId: leg.bet_id,
+        userId: leg.user_id,
+        outcome: result.status,
+        payout: String(result.payout),
+        stake: leg.stake,
+        seasonId: leg.season_id,
+        betType: 'SINGLE',
+      }),
+    });
+    settled.push({ betType: 'SINGLE', outcome: result.status, payout: result.payout });
+  }
+  await enqueueMany(client, 'betting', messages);
+  return settled;
+}
+
+export async function settleLegs(
+  pool: Pool,
+  marketId: string,
+  legs: readonly OpenLeg[],
+  decide: (leg: OpenLeg) => Outcome,
+  finishedAt?: Date | null,
+): Promise<number> {
+  let settled = 0;
+  for (let offset = 0; offset < legs.length; offset += SETTLE_CHUNK) {
+    const chunk = legs.slice(offset, offset + SETTLE_CHUNK);
+    const outcomes = chunk.map(decide);
+    const singles = await tx(pool, (client) => settleChunk(client, marketId, chunk, outcomes));
+    for (const single of singles) recordSettled(single.betType, single.outcome, single.payout, finishedAt);
+    settled += singles.length;
+  }
+  return settled;
+}
+
+async function settleMarket(runtime: Runtime, marketId: string, decide: (leg: OpenLeg) => Outcome): Promise<void> {
   const race = await one(
     runtime.pool,
     'SELECT r.finished_at FROM market.markets m JOIN racing.races r USING (race_id) WHERE m.market_id = $1',
@@ -49,53 +143,11 @@ async function settleMarket(
     runtime.pool,
     `SELECT l.*, b.type AS bet_type, b.status AS bet_status, b.stake, b.season_id
      FROM betting.bet_legs l JOIN betting.bets b USING (user_id, bet_id)
-     WHERE l.market_id = $1 AND l.status = 'OPEN' AND b.status IN ('ACCEPTED', 'CASHED_OUT')`,
+     WHERE l.market_id = $1 AND l.status = 'OPEN' AND b.status IN ('ACCEPTED', 'CASHED_OUT')
+     ORDER BY l.user_id, l.bet_id, l.leg_no`,
     [marketId],
   );
-  let settled = 0;
-  for (const leg of legs) {
-    const outcome = decide(leg);
-    await tx(runtime.pool, async (client) => {
-      const updated = await client.query(
-        `UPDATE betting.bet_legs SET status = $4, settled_at = now() WHERE user_id = $1 AND bet_id = $2 AND leg_no = $3 AND status = 'OPEN'`,
-        [leg.user_id, leg.bet_id, leg.leg_no, outcome],
-      );
-      if (updated.rowCount === 0 || leg.bet_status !== 'ACCEPTED') return;
-      if (leg.bet_type === 'COMBO') {
-        await enqueue(
-          client,
-          'betting',
-          Topics.betEvents,
-          leg.bet_id,
-          payload('legSettled', { betId: leg.bet_id, legNo: leg.leg_no, marketId, outcome, userId: leg.user_id }),
-        );
-        return;
-      }
-      const result = singleOutcome(Number(leg.stake), leg.locked_price ?? leg.accepted_price, outcome);
-      const bet = await client.query(
-        `UPDATE betting.bets SET status = $3, payout = $4, settled_at = now() WHERE user_id = $1 AND bet_id = $2 AND status = 'ACCEPTED'`,
-        [leg.user_id, leg.bet_id, result.status, result.payout],
-      );
-      if (bet.rowCount === 0) return;
-      await enqueue(
-        client,
-        'betting',
-        Topics.betEvents,
-        leg.user_id,
-        payload('betSettled', {
-          betId: leg.bet_id,
-          userId: leg.user_id,
-          outcome: result.status,
-          payout: String(result.payout),
-          stake: leg.stake,
-          seasonId: leg.season_id,
-          betType: 'SINGLE',
-        }),
-      );
-      recordSettled('SINGLE', result.status, result.payout, race?.finished_at);
-      settled++;
-    });
-  }
+  const settled = await settleLegs(runtime.pool, marketId, legs, decide, race?.finished_at);
   if (legs.length > 0) log.info('market settled', { marketId, legs: legs.length, singles: settled });
 }
 

@@ -211,3 +211,39 @@ fn trifecta_joint_distribution_matches_the_position_marginals() {
     }
     assert!(table.trifecta(0, 1, count).abs() < f64::EPSILON);
 }
+
+#[test]
+fn warming_the_hidden_model_ahead_of_time_keeps_live_prices_bit_exact() {
+    let params = support::params();
+    let venue = support::venue("v_riverside_oval");
+    let field = support::varied_field("HORSE", 8, 13);
+    let plan = plan_race(&params, &venue, "HORSE", "STANDARD", &field).expect("plan");
+    let inputs = support::race_inputs("HORSE", plan.laps, field.clone());
+    let sealed = simulate(&params, &venue, &inputs, &support::seed(7)).expect("simulate");
+    let tick = sealed.script.result.finish_tick / 3;
+    let revealed = RevealedState::from_script(&sealed.script, tick).expect("tick");
+    let lazy = PreparedRace::new(&params, &venue, "HORSE", plan.laps, &field).expect("race");
+    let warmed = PreparedRace::new(&params, &venue, "HORSE", plan.laps, &field).expect("race");
+    assert!(!warmed.hidden_model_ready());
+    warmed.warm_hidden_model();
+    assert!(warmed.hidden_model_ready());
+    assert!(!lazy.hidden_model_ready());
+    let from_lazy = estimate_probabilities(&lazy, Some(&revealed), 400, 2, [5; 32]).expect("lazy");
+    let from_warmed =
+        estimate_probabilities(&warmed, Some(&revealed), 400, 2, [5; 32]).expect("warmed");
+    assert!(lazy.hidden_model_ready());
+    assert_eq!(from_lazy.runs, from_warmed.runs);
+    for (left, right) in from_lazy.positions.iter().zip(&from_warmed.positions) {
+        let left: Vec<u64> = left.iter().map(|value| value.to_bits()).collect();
+        let right: Vec<u64> = right.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(left, right);
+    }
+    for lap in 1..=plan.laps {
+        for entrant in 0..field.len() {
+            assert_eq!(
+                from_lazy.leader_at_lap(entrant, lap).to_bits(),
+                from_warmed.leader_at_lap(entrant, lap).to_bits()
+            );
+        }
+    }
+}
