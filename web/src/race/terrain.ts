@@ -62,7 +62,7 @@ const THEMES: Record<string, Omit<Theme, keyof typeof BASE> & Partial<Theme>> = 
     lake: '#3c6f86',
     lakeRoughness: 0.05,
     shoreTint: '#d8cfa0',
-    tufts: 22000,
+    tufts: 14000,
     tuftLight: '#5c9238',
     tuftDark: '#234a1b',
     stripes: 0.085,
@@ -97,7 +97,7 @@ const THEMES: Record<string, Omit<Theme, keyof typeof BASE> & Partial<Theme>> = 
     peakLine: 0.45,
     lakeRoughness: 0.1,
     shoreTint: '#c9a878',
-    tufts: 9000,
+    tufts: 6000,
     tuftLight: '#8f9448',
     tuftDark: '#4a5226',
   },
@@ -114,7 +114,7 @@ const THEMES: Record<string, Omit<Theme, keyof typeof BASE> & Partial<Theme>> = 
     lake: '#4f5a3c',
     lakeRoughness: 0.08,
     shoreTint: '#6a5a40',
-    tufts: 14000,
+    tufts: 9000,
     tuftHeight: 0.36,
     tuftLight: '#6f9a40',
     tuftDark: '#2a4a1c',
@@ -207,13 +207,275 @@ function ribbon(
   return geometry;
 }
 
-type Placement = { x: number; y: number; z: number; scale: number; rot: number };
+export type TrackLocation = { distance: number; edge: number; lateral: number; inside: boolean; y: number };
+
+const SHADOW_REACH = 30;
+const TUFT_CHUNK = 50;
+const TUFT_SCALE = 1.12;
+const LEAF = 8;
+const BLEND_EXACT = 48;
+
+export class TrackLocator {
+  private readonly n: number;
+  private readonly elevated: boolean;
+  private readonly mid: number;
+  private readonly half: number;
+  private readonly xs: Float64Array;
+  private readonly ys: Float64Array;
+  private readonly zs: Float64Array;
+  private readonly nxs: Float64Array;
+  private readonly nzs: Float64Array;
+  private readonly leaves: number;
+  private readonly minX: Float64Array;
+  private readonly maxX: Float64Array;
+  private readonly minZ: Float64Array;
+  private readonly maxZ: Float64Array;
+  private readonly centreX: Float64Array;
+  private readonly centreZ: Float64Array;
+  private readonly meanY: Float64Array;
+  private readonly counts: Float64Array;
+  private readonly groups: number;
+  private readonly groupMinX: Float64Array;
+  private readonly groupMaxX: Float64Array;
+  private readonly groupMinZ: Float64Array;
+  private readonly groupMaxZ: Float64Array;
+  private readonly lowX: number;
+  private readonly highX: number;
+  private readonly lowZ: number;
+  private readonly highZ: number;
+  private readonly rows: number;
+  private readonly rowStarts: Int32Array;
+  private readonly rowLeaves: Int32Array;
+  private readonly slack: number;
+  private last = 0;
+
+  constructor(track: TrackPath) {
+    this.elevated = track.maxY > 0.05;
+    const samples = track.samples(2);
+    const n = samples.length;
+    this.n = n;
+    this.xs = new Float64Array(n + 1);
+    this.ys = new Float64Array(n + 1);
+    this.zs = new Float64Array(n + 1);
+    this.nxs = new Float64Array(n);
+    this.nzs = new Float64Array(n);
+    const { xs, ys, zs } = this;
+    samples.forEach((s, i) => {
+      const f = track.frame(s);
+      xs[i] = f.x;
+      ys[i] = f.y;
+      zs[i] = f.z;
+      this.nxs[i] = f.nx;
+      this.nzs[i] = f.nz;
+    });
+    xs[n] = xs[0];
+    ys[n] = ys[0];
+    zs[n] = zs[0];
+    this.mid = (track.innerOffset() + track.outerOffset()) / 2;
+    this.half = (track.outerOffset() - track.innerOffset()) / 2;
+    this.slack = 1e-6 * (1 + Math.max(Math.abs(track.minX), Math.abs(track.maxX)));
+
+    const leaves = Math.ceil(n / LEAF);
+    this.leaves = leaves;
+    const minX = new Float64Array(leaves).fill(Infinity);
+    const maxX = new Float64Array(leaves).fill(-Infinity);
+    const minZ = new Float64Array(leaves).fill(Infinity);
+    const maxZ = new Float64Array(leaves).fill(-Infinity);
+    const centreX = new Float64Array(leaves);
+    const centreZ = new Float64Array(leaves);
+    const meanY = new Float64Array(leaves);
+    const counts = new Float64Array(leaves);
+    this.minX = minX;
+    this.maxX = maxX;
+    this.minZ = minZ;
+    this.maxZ = maxZ;
+    this.centreX = centreX;
+    this.centreZ = centreZ;
+    this.meanY = meanY;
+    this.counts = counts;
+    for (let l = 0; l < leaves; l += 1) {
+      const from = l * LEAF;
+      const to = Math.min(n, from + LEAF);
+      for (let k = from; k <= to; k += 1) {
+        minX[l] = Math.min(minX[l], xs[k]);
+        maxX[l] = Math.max(maxX[l], xs[k]);
+        minZ[l] = Math.min(minZ[l], zs[k]);
+        maxZ[l] = Math.max(maxZ[l], zs[k]);
+      }
+      counts[l] = to - from;
+      for (let k = from; k < to; k += 1) {
+        centreX[l] += xs[k] / counts[l];
+        centreZ[l] += zs[k] / counts[l];
+        meanY[l] += ys[k] / counts[l];
+      }
+    }
+
+    const groups = Math.ceil(leaves / LEAF);
+    this.groups = groups;
+    this.groupMinX = new Float64Array(groups).fill(Infinity);
+    this.groupMaxX = new Float64Array(groups).fill(-Infinity);
+    this.groupMinZ = new Float64Array(groups).fill(Infinity);
+    this.groupMaxZ = new Float64Array(groups).fill(-Infinity);
+    for (let l = 0; l < leaves; l += 1) {
+      const g = Math.floor(l / LEAF);
+      this.groupMinX[g] = Math.min(this.groupMinX[g], minX[l]);
+      this.groupMaxX[g] = Math.max(this.groupMaxX[g], maxX[l]);
+      this.groupMinZ[g] = Math.min(this.groupMinZ[g], minZ[l]);
+      this.groupMaxZ[g] = Math.max(this.groupMaxZ[g], maxZ[l]);
+    }
+    this.lowX = Math.min(...this.groupMinX);
+    this.highX = Math.max(...this.groupMaxX);
+    this.lowZ = Math.min(...this.groupMinZ);
+    this.highZ = Math.max(...this.groupMaxZ);
+    this.rows = Math.max(1, Math.min(64, Math.ceil((this.highZ - this.lowZ) / 8)));
+    this.rowStarts = new Int32Array(this.rows + 1);
+    const rowLeaves: number[] = [];
+    for (let r = 0; r < this.rows; r += 1) {
+      for (let l = 0; l < leaves; l += 1) if (this.row(minZ[l]) <= r && this.row(maxZ[l]) >= r) rowLeaves.push(l);
+      this.rowStarts[r + 1] = rowLeaves.length;
+    }
+    this.rowLeaves = Int32Array.from(rowLeaves);
+  }
+
+  private row(z: number): number {
+    const span = this.highZ - this.lowZ || 1;
+    return Math.min(this.rows - 1, Math.max(0, Math.floor(((z - this.lowZ) / span) * this.rows)));
+  }
+
+  private blend(x: number, z: number): number {
+    const { xs, ys, zs, centreX, centreZ, meanY, counts } = this;
+    const exact = BLEND_EXACT * BLEND_EXACT;
+    let weight = 0;
+    let weighted = 0;
+    for (let l = 0; l < this.leaves; l += 1) {
+      const gx = x - centreX[l];
+      const gz = z - centreZ[l];
+      const dc = gx * gx + gz * gz;
+      if (dc > exact) {
+        const w = counts[l] / (dc * dc + 1);
+        weight += w;
+        weighted += w * meanY[l];
+        continue;
+      }
+      const to = Math.min(this.n, l * LEAF + LEAF);
+      for (let k = l * LEAF; k < to; k += 1) {
+        const dx = x - xs[k];
+        const dz = z - zs[k];
+        const d = dx * dx + dz * dz;
+        const w = 1 / (d * d + 1);
+        weight += w;
+        weighted += w * ys[k];
+      }
+    }
+    return weighted / weight;
+  }
+
+  private nearest(x: number, z: number): number {
+    const { xs, zs, minX, maxX, minZ, maxZ, groupMinX, groupMaxX, groupMinZ, groupMaxZ } = this;
+    let nearest = this.last;
+    let best = (x - xs[nearest]) ** 2 + (z - zs[nearest]) ** 2;
+    for (let g = 0; g < this.groups; g += 1) {
+      const hx = Math.max(groupMinX[g] - x, 0, x - groupMaxX[g]);
+      const hz = Math.max(groupMinZ[g] - z, 0, z - groupMaxZ[g]);
+      if (hx * hx + hz * hz > best) continue;
+      const end = Math.min(this.leaves, g * LEAF + LEAF);
+      for (let l = g * LEAF; l < end; l += 1) {
+        const gx = Math.max(minX[l] - x, 0, x - maxX[l]);
+        const gz = Math.max(minZ[l] - z, 0, z - maxZ[l]);
+        if (gx * gx + gz * gz > best) continue;
+        const to = Math.min(this.n, l * LEAF + LEAF);
+        for (let k = l * LEAF; k < to; k += 1) {
+          const dx = x - xs[k];
+          const dz = z - zs[k];
+          const d = dx * dx + dz * dz;
+          if (d < best || (d === best && k < nearest)) {
+            best = d;
+            nearest = k;
+          }
+        }
+      }
+    }
+    this.last = nearest;
+    return nearest;
+  }
+
+  private crossings(x: number, z: number): number {
+    const { xs, zs, minX, maxX, minZ, maxZ, rowStarts, rowLeaves, slack } = this;
+    if (x < this.lowX - slack || x > this.highX + slack || z < this.lowZ || z >= this.highZ) return 0;
+    const r = this.row(z);
+    let crossings = 0;
+    for (let c = rowStarts[r]; c < rowStarts[r + 1]; c += 1) {
+      const l = rowLeaves[c];
+      if (z < minZ[l] || z >= maxZ[l] || x > maxX[l] + slack) continue;
+      const left = x < minX[l] - slack;
+      const to = Math.min(this.n, l * LEAF + LEAF);
+      for (let k = l * LEAF; k < to; k += 1) {
+        if (zs[k] > z === zs[k + 1] > z) continue;
+        if (left || x < ((xs[k + 1] - xs[k]) * (z - zs[k])) / (zs[k + 1] - zs[k]) + xs[k]) crossings += 1;
+      }
+    }
+    return crossings;
+  }
+
+  locate(x: number, z: number): TrackLocation {
+    const k = this.nearest(x, z);
+    const dx = x - this.xs[k];
+    const dz = z - this.zs[k];
+    const lateral = dx * this.nxs[k] + dz * this.nzs[k];
+    return {
+      distance: Math.sqrt(dx * dx + dz * dz),
+      edge: Math.max(0, Math.abs(lateral - this.mid) - this.half),
+      lateral,
+      inside: this.crossings(x, z) % 2 === 1,
+      y: this.elevated ? this.blend(x, z) : this.ys[k],
+    };
+  }
+}
+
+export function trackLocator(track: TrackPath): (x: number, z: number) => TrackLocation {
+  const locator = new TrackLocator(track);
+  return (x, z) => locator.locate(x, z);
+}
+
+type Placement = { x: number; y: number; z: number; scale: number; rot: number; near: boolean };
 
 function place<T extends THREE.Object3D>(parent: THREE.Object3D, object: T, cast = false, receive = true): T {
   object.castShadow = cast;
   object.receiveShadow = receive;
   parent.add(object);
   return object;
+}
+
+function bound(mesh: THREE.InstancedMesh, pad: number): void {
+  mesh.computeBoundingSphere();
+  if (mesh.boundingSphere) mesh.boundingSphere.radius += pad;
+}
+
+function chunked(
+  group: THREE.Group,
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material,
+  keys: string[],
+  matrices: Float32Array,
+  colors: Float32Array,
+  cast: (key: string) => boolean,
+): THREE.InstancedMesh[] {
+  const lists = new Map<string, number[]>();
+  keys.forEach((key, i) => {
+    const list = lists.get(key);
+    if (list) list.push(i);
+    else lists.set(key, [i]);
+  });
+  const color = new THREE.Color();
+  return [...lists].map(([key, list]) => {
+    const mesh = new THREE.InstancedMesh(geometry, material, list.length);
+    list.forEach((source, i) => {
+      mesh.instanceMatrix.array.set(matrices.subarray(source * 16, source * 16 + 16), i * 16);
+      mesh.setColorAt(i, color.fromArray(colors, source * 3));
+    });
+    bound(mesh, 1);
+    return place(group, mesh, cast(key));
+  });
 }
 
 function scatterInstances(
@@ -223,12 +485,14 @@ function scatterInstances(
   placements: Placement[],
   random: () => number,
   jitter: number,
-): THREE.InstancedMesh | null {
+  chunk: (placement: Placement) => string,
+): THREE.InstancedMesh[] {
   if (!placements.length) {
     geometry.dispose();
-    return null;
+    return [];
   }
-  const mesh = new THREE.InstancedMesh(geometry, material, placements.length);
+  const matrices = new Float32Array(placements.length * 16);
+  const colors = new Float32Array(placements.length * 3);
   const matrix = new THREE.Matrix4();
   const quaternion = new THREE.Quaternion();
   const euler = new THREE.Euler();
@@ -240,12 +504,12 @@ function scatterInstances(
     quaternion.setFromEuler(euler);
     position.set(placement.x, placement.y, placement.z);
     scale.set(placement.scale, placement.scale * (0.9 + random() * 0.25), placement.scale);
-    matrix.compose(position, quaternion, scale);
-    mesh.setMatrixAt(i, matrix);
+    matrix.compose(position, quaternion, scale).toArray(matrices, i * 16);
     const v = 1 - jitter + random() * jitter * 2;
-    mesh.setColorAt(i, color.setRGB(v * (1 + (random() - 0.5) * jitter), v, v * (1 + (random() - 0.5) * jitter)));
+    color.setRGB(v * (1 + (random() - 0.5) * jitter), v, v * (1 + (random() - 0.5) * jitter)).toArray(colors, i * 3);
   });
-  return place(group, mesh, true);
+  const keys = placements.map(chunk);
+  return chunked(group, geometry, material, keys, matrices, colors, (key) => key.startsWith('near'));
 }
 
 export function buildLandVenue(track: TrackPath, surface: string, random: () => number, seedText: string): LandVenue {
@@ -260,50 +524,9 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
   const elevated = track.maxY > 0.05;
   const bed = elevated ? -0.5 : -0.12;
 
-  const path = track.samples(2).map((s) => {
-    const f = track.frame(s);
-    return { x: f.x, y: f.y, z: f.z, nx: f.nx, nz: f.nz };
-  });
   const inner = track.innerOffset();
   const outer = track.outerOffset();
-  const mid = (inner + outer) / 2;
-  const half = (outer - inner) / 2;
-
-  const locate = (x: number, z: number) => {
-    let best = Infinity;
-    let side = 0;
-    let y = 0;
-    let weight = 0;
-    let weighted = 0;
-    let crossings = 0;
-    for (let i = 0; i < path.length; i += 1) {
-      const a = path[i];
-      const dx = x - a.x;
-      const dz = z - a.z;
-      const d = dx * dx + dz * dz;
-      if (d < best) {
-        best = d;
-        side = dx * a.nx + dz * a.nz;
-        y = a.y;
-      }
-      if (elevated) {
-        const w = 1 / (d * d + 1);
-        weight += w;
-        weighted += w * a.y;
-      }
-      const b = path[(i + 1) % path.length];
-      if (a.z > z !== b.z > z && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) crossings += 1;
-    }
-    const distance = Math.sqrt(best);
-    const lateral = side;
-    return {
-      distance,
-      edge: Math.max(0, Math.abs(lateral - mid) - half),
-      lateral,
-      inside: crossings % 2 === 1,
-      y: elevated ? weighted / weight : y,
-    };
-  };
+  const locate = trackLocator(track);
 
   let lake: { x: number; z: number; rx: number; rz: number; rot: number } | null = null;
   if (theme.lake) {
@@ -710,9 +933,9 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     bodies.count = count;
     heads.count = count;
     crowd = { bodies, heads, total: count };
-    bodies.frustumCulled = false;
-    heads.frustumCulled = false;
-    place(standGroup, bodies, true, false);
+    bound(bodies, 0.5);
+    bound(heads, 0.5);
+    place(standGroup, bodies, false, false);
     standGroup.add(heads);
 
     const flagColors = ['#d6453d', '#f2b632', '#3f6ea5', '#f1ede2', '#2f8f7f'];
@@ -784,7 +1007,14 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     const h = heightAt(x, z);
     if (h > theme.mountains * 0.55) continue;
     const kind = random() < 0.16 ? 3 : random() < 0.14 ? 2 : grove > 0.55 ? 0 : 1;
-    placements[kind].push({ x, y: h - 0.05, z, scale: 0.85 + random() * 0.8, rot: random() * Math.PI * 2 });
+    placements[kind].push({
+      x,
+      y: h - 0.05,
+      z,
+      scale: 0.85 + random() * 0.8,
+      rot: random() * Math.PI * 2,
+      near: info.edge < SHADOW_REACH,
+    });
     placed += 1;
   }
 
@@ -798,14 +1028,19 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
     );
   const solidMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 });
   const treeSeed = seed % 50;
+  const cluster = size * 0.8;
+  const chunk = (placement: Placement) => {
+    const cell = placement.near ? cluster : cluster * 2;
+    return `${placement.near ? 'near' : 'far'}:${Math.floor((placement.x - cx) / cell)}:${Math.floor((placement.z - cz) / cell)}`;
+  };
   (SCENERY[surface] ?? SCENERY.GRASS).forEach(([build, sway, scale], i) => {
     for (const placement of placements[i]) placement.scale *= scale;
     const material = sway ? foliageMaterial(sway[0], sway[1]) : solidMaterial;
-    const mesh = scatterInstances(group, build(treeSeed + i + 1), material, placements[i], random, 0.14);
-    if (mesh) thinned.push({ mesh, total: mesh.count, floor: 0.3 });
+    for (const mesh of scatterInstances(group, build(treeSeed + i + 1), material, placements[i], random, 0.14, chunk))
+      thinned.push({ mesh, total: mesh.count, floor: 0.3 });
   });
 
-  let tufts: THREE.InstancedMesh | null = null;
+  const tufts: { mesh: THREE.InstancedMesh; total: number }[] = [];
   if (theme.tufts > 0) {
     const tuftMaterial = swayMaterial(
       new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, side: THREE.DoubleSide }),
@@ -814,13 +1049,11 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       0,
       'grass',
     );
-    tufts = new THREE.InstancedMesh(
-      grassTuft(theme.tuftHeight, theme.tuftLight, theme.tuftDark),
-      tuftMaterial,
-      theme.tufts,
-    );
     const euler = new THREE.Euler();
     const scale = new THREE.Vector3();
+    const matrices = new Float32Array(theme.tufts * 16);
+    const colors = new Float32Array(theme.tufts * 3);
+    const keys: string[] = [];
     for (let i = 0; i < theme.tufts; i += 1) {
       const s = random() * track.lapLength;
       const outside = random() < 0.56;
@@ -830,17 +1063,17 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
       const fall = smooth(0.55, 1, depth) * (drop + 0.05);
       euler.set(0, random() * Math.PI * 2, 0);
       quaternion.setFromEuler(euler);
-      const k = 0.7 + random() * 0.9;
+      const k = (0.7 + random() * 0.9) * TUFT_SCALE;
       scale.set(k, k * (0.7 + random() * 0.7), k);
       position.set(p.x, p.y + 0.02 + fall, p.z);
-      matrix.compose(position, quaternion, scale);
-      tufts.setMatrixAt(i, matrix);
+      matrix.compose(position, quaternion, scale).toArray(matrices, i * 16);
       const v = 0.8 + random() * 0.4;
-      tufts.setColorAt(i, color.setRGB(v, v * (0.95 + random() * 0.1), v * 0.9));
+      color.setRGB(v, v * (0.95 + random() * 0.1), v * 0.9).toArray(colors, i * 3);
+      keys.push(`${Math.floor(s / TUFT_CHUNK)}`);
     }
-    tufts.receiveShadow = true;
-    tufts.frustumCulled = false;
-    group.add(tufts);
+    const geometry = grassTuft(theme.tuftHeight, theme.tuftLight, theme.tuftDark);
+    for (const mesh of chunked(group, geometry, tuftMaterial, keys, matrices, colors, () => false))
+      tufts.push({ mesh, total: mesh.count });
   }
 
   return {
@@ -859,7 +1092,7 @@ export function buildLandVenue(track: TrackPath, surface: string, random: () => 
         crowd.bodies.count = people;
         crowd.heads.count = people;
       }
-      if (tufts) tufts.count = Math.round(theme.tufts * d);
+      for (const item of tufts) item.mesh.count = Math.round(item.total * d);
     },
   };
 }

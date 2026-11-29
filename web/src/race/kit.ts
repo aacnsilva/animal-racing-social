@@ -40,10 +40,11 @@ export function paint(geometry: THREE.BufferGeometry, tint: Tint): THREE.BufferG
   const p = new THREE.Vector3();
   const n = new THREE.Vector3();
   const base = typeof tint === 'function' ? null : new THREE.Color(tint);
+  const white = new THREE.Color('#ffffff');
   for (let i = 0; i < position.count; i += 1) {
     if (base) color.copy(base);
     else if (typeof tint === 'function') {
-      color.set('#ffffff');
+      color.copy(white);
       p.fromBufferAttribute(position, i);
       n.fromBufferAttribute(normal, i);
       tint(color, p, n);
@@ -444,9 +445,16 @@ type Texel = (x: number, y: number, i: number) => [number, number, number];
 export function pixelTexture(size: number, texel: Texel, srgb = true): THREE.CanvasTexture {
   const texture = canvasTexture(size, size, (ctx) => {
     const image = ctx.createImageData(size, size);
-    for (let i = 0; i < size * size; i += 1) {
-      const [r, g, b] = texel(i % size, Math.floor(i / size), i);
-      image.data.set([r * 255, g * 255, b * 255, 255], i * 4);
+    const data = image.data;
+    for (let y = 0, i = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1, i += 1) {
+        const rgb = texel(x, y, i);
+        const o = i * 4;
+        data[o] = rgb[0] * 255;
+        data[o + 1] = rgb[1] * 255;
+        data[o + 2] = rgb[2] * 255;
+        data[o + 3] = 255;
+      }
     }
     ctx.putImageData(image, 0, 0);
   });

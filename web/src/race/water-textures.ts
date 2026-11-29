@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { canvasTexture, hash2 as hash, normalTexture, pixelTexture, repeating, tileFbm } from './kit';
+import { canvasTexture, hash2 as hash, memo, normalTexture, pixelTexture, repeating, tileFbm } from './kit';
 
 const TAU = Math.PI * 2;
 
@@ -10,6 +10,16 @@ function rgb(hex: string): [number, number, number] {
 }
 
 export function causticTexture(size = 512): THREE.DataTexture {
+  const texture = repeating(new THREE.DataTexture(causticPixels(size), size, size, THREE.RGBAFormat));
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = 4;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+const causticPixels = memo((size: number): Uint8Array => {
   let seed = 12345;
   const rnd = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -87,14 +97,8 @@ export function causticTexture(size = 512): THREE.DataTexture {
     data[i * 4 + 2] = byte;
     data[i * 4 + 3] = 255;
   }
-  const texture = repeating(new THREE.DataTexture(data, size, size, THREE.RGBAFormat));
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.generateMipmaps = true;
-  texture.anisotropy = 4;
-  texture.needsUpdate = true;
-  return texture;
-}
+  return data;
+});
 
 export function detailTexture(): THREE.CanvasTexture {
   const a = tileFbm(256, 6, 5, 31, 0.55);

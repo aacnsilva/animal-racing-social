@@ -136,6 +136,17 @@ function readHorizon(renderer: THREE.WebGLRenderer, target: THREE.WebGLCubeRende
 
 const luma = (c: THREE.Color) => c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
 
+type Readout = { gain: number; zenith: THREE.Color; horizon: THREE.Color };
+
+const READOUTS = new Map<string, Readout>();
+
+function backdropSize(renderer: THREE.WebGLRenderer, lite: boolean): number {
+  if (lite) return 256;
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  const compact = typeof window !== 'undefined' && Math.max(window.innerWidth, window.innerHeight) < 900;
+  return Math.min(coarse || compact ? 512 : 1024, renderer.capabilities.maxCubemapSize);
+}
+
 export function bakeAtmosphere(
   renderer: THREE.WebGLRenderer,
   surface: string,
@@ -173,32 +184,43 @@ export function bakeAtmosphere(
     );
   uniforms.showSunDisc.value = 0;
 
-  const size = lite ? 256 : 1024;
   const options = { type: THREE.HalfFloatType, generateMipmaps: false, minFilter: THREE.LinearFilter };
-  const backdrop = new THREE.WebGLCubeRenderTarget(size, options);
   const ambient = new THREE.WebGLCubeRenderTarget(256, options);
   const toneMapping = renderer.toneMapping;
   renderer.toneMapping = THREE.NoToneMapping;
-  new THREE.CubeCamera(1, 3000, ambient).update(renderer, stage);
 
-  const rows: number[] = [];
-  for (const [low, high] of readHorizon(renderer, ambient)) rows.push(Math.max(luma(low), luma(high)));
-  rows.sort((a, b) => a - b);
-  const typical = rows[Math.floor(rows.length / 2)];
-  const zenith = readTexel(renderer, ambient, 2, 128, 128);
-  const gain = 1.3 / Math.max(0.2, typical, luma(zenith));
-  cap.value = 2.6 / gain;
-  new THREE.CubeCamera(1, 3000, ambient).update(renderer, stage);
+  const key = `${surface}|${seed}|${facing ?? ''}|${lite ? 1 : 0}`;
+  let readout = READOUTS.get(key);
+  if (!readout) {
+    new THREE.CubeCamera(1, 3000, ambient).update(renderer, stage);
+    const rows: number[] = [];
+    for (const [low, high] of readHorizon(renderer, ambient)) rows.push(Math.max(luma(low), luma(high)));
+    rows.sort((a, b) => a - b);
+    const typical = rows[Math.floor(rows.length / 2)];
+    const zenith = readTexel(renderer, ambient, 2, 128, 128);
+    const gain = 1.3 / Math.max(0.2, typical, luma(zenith));
+    cap.value = 2.6 / gain;
+    new THREE.CubeCamera(1, 3000, ambient).update(renderer, stage);
+    const horizon = new THREE.Color(0, 0, 0);
+    let counted = 0;
+    for (const [low, high] of readHorizon(renderer, ambient)) {
+      horizon.add(luma(low) > luma(high) ? low : high);
+      counted += 1;
+    }
+    horizon.multiplyScalar(1 / counted);
+    readout = { gain, zenith, horizon };
+    if (typical > 0 && !renderer.getContext().isContextLost()) READOUTS.set(key, readout);
+  } else {
+    cap.value = 2.6 / readout.gain;
+    new THREE.CubeCamera(1, 3000, ambient).update(renderer, stage);
+  }
+  const backdrop = new THREE.WebGLCubeRenderTarget(backdropSize(renderer, lite), options);
   new THREE.CubeCamera(1, 3000, backdrop).update(renderer, stage);
   renderer.toneMapping = toneMapping;
 
-  const horizon = new THREE.Color(0, 0, 0);
-  let counted = 0;
-  for (const [low, high] of readHorizon(renderer, ambient)) {
-    horizon.add(luma(low) > luma(high) ? low : high);
-    counted += 1;
-  }
-  horizon.multiplyScalar(1 / counted);
+  const { gain } = readout;
+  const zenith = readout.zenith.clone();
+  const horizon = readout.horizon.clone();
   const haze = horizon
     .clone()
     .lerp(zenith, 0.3)
