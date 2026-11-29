@@ -2218,17 +2218,6 @@ table.table {
     0 24px 60px rgba(0, 0, 0, 0.5);
 }
 
-.viewer::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  background:
-    linear-gradient(180deg, rgba(0, 0, 0, 0.38), transparent 22%, transparent 74%, rgba(0, 0, 0, 0.45)),
-    radial-gradient(120% 90% at 50% 50%, transparent 60%, rgba(0, 0, 0, 0.35));
-}
-
 .viewer-canvas {
   position: absolute;
   z-index: 0;
@@ -2351,10 +2340,12 @@ table.table {
 
 .hud-progress i {
   display: block;
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, var(--accent), #fff);
   box-shadow: 0 0 10px var(--accent);
-  transition: width 0.25s linear;
+  transform-origin: left;
+  transition: transform 0.25s linear;
 }
 
 .hud-cams,
@@ -2374,10 +2365,9 @@ table.table {
 
 .hud-focus select {
   max-width: min(220px, 46vw);
-  background: rgba(7, 9, 12, 0.78);
-  backdrop-filter: blur(8px);
+  background: rgba(9, 13, 18, 0.88);
   color: #fff;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 6px;
   padding: 5px 9px;
   font-weight: 800;
@@ -2405,9 +2395,8 @@ table.table {
 }
 
 .hud-pill {
-  background: linear-gradient(180deg, rgba(14, 18, 23, 0.86), rgba(7, 9, 12, 0.82));
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(9, 13, 18, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 6px;
   padding: 6px 11px;
   font-weight: 800;
@@ -2440,11 +2429,10 @@ table.table {
   min-width: 0;
   display: flex;
   gap: 3px;
-  background: rgba(7, 9, 12, 0.8);
-  backdrop-filter: blur(8px);
+  background: rgba(9, 13, 18, 0.88);
   border-radius: 7px;
   padding: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 
@@ -2499,14 +2487,14 @@ table.table {
 }
 
 .hud-ticker div {
-  background: linear-gradient(90deg, rgba(7, 9, 12, 0.88), rgba(7, 9, 12, 0.6));
-  backdrop-filter: blur(6px);
+  background: rgba(9, 13, 18, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-left: 3px solid var(--info);
   border-radius: 4px;
   padding: 4px 10px;
   font-size: 0.8rem;
   font-weight: 600;
   color: #fff;
-  border-left: 3px solid var(--info);
   animation: ticker-in 0.35s var(--ease-out);
 }
 
@@ -2533,9 +2521,8 @@ table.table {
 
 .hud-center > div {
   pointer-events: auto;
-  background: linear-gradient(180deg, rgba(14, 18, 23, 0.88), rgba(7, 9, 12, 0.84));
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(9, 13, 18, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-top: 2px solid var(--accent);
   border-radius: 10px;
   padding: 14px 26px;
@@ -2568,9 +2555,8 @@ table.table {
   display: flex;
   align-items: center;
   gap: 10px;
-  background: rgba(7, 9, 12, 0.85);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(9, 13, 18, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 8px;
   padding: 6px 10px;
   color: #fff;
@@ -2776,9 +2762,11 @@ table.table {
 
 .stamina i {
   display: block;
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, #1fb57a, var(--turf));
-  transition: width 0.3s linear;
+  transform-origin: left;
+  transition: transform 0.3s linear;
 }
 
 .feed {
@@ -2846,12 +2834,21 @@ table.table {
 }
 
 .market-live {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--turf);
-  box-shadow: 0 0 0 0 rgba(46, 229, 157, 0.6);
+}
+
+.market-live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: rgba(46, 229, 157, 0.6);
   animation: live-ring 2s infinite;
+  pointer-events: none;
 }
 
 .market-group-title h3 {
@@ -2937,13 +2934,15 @@ table.table {
   left: 0;
   top: 2px;
   bottom: 2px;
+  width: 100%;
   z-index: -1;
   border-radius: 5px;
   background: linear-gradient(90deg, rgba(90, 176, 255, 0.16), rgba(90, 176, 255, 0.03));
   box-shadow: inset 2px 0 0 rgba(90, 176, 255, 0.45);
   grid-column: 1 / 4;
   grid-row: 1;
-  transition: width 0.6s var(--ease-out);
+  transform-origin: left;
+  transition: transform 0.6s var(--ease-out);
   pointer-events: none;
 }
 
@@ -3010,10 +3009,12 @@ table.table {
 
 .price[data-move='up'] {
   color: #b9ffde;
+  border-color: rgba(46, 229, 157, 0.6);
 }
 
 .price[data-move='down'] {
   color: #ffd2c2;
+  border-color: rgba(255, 106, 61, 0.6);
 }
 
 .price:hover:not(:disabled) {
@@ -5869,6 +5870,9 @@ html.gp-lock body {
 
 .gp-loading.done {
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  animation: none;
 }
 
 .gp-loading i {
@@ -5879,6 +5883,11 @@ html.gp-lock body {
   border-radius: 50%;
   animation: gp-turn 0.8s linear infinite;
   will-change: transform;
+}
+
+.gp-loading.done i {
+  animation: none;
+  visibility: hidden;
 }
 
 .gp-loading b {
@@ -5911,6 +5920,7 @@ html.gp-lock body {
   position: absolute;
   inset: -20%;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   transition: opacity 0.25s ease;
   background: repeating-conic-gradient(
@@ -5921,6 +5931,12 @@ html.gp-lock body {
   );
   -webkit-mask-image: radial-gradient(circle at 50% 46%, transparent 0 34%, #000 78%);
   mask-image: radial-gradient(circle at 50% 46%, transparent 0 34%, #000 78%);
+  animation: none;
+}
+
+.gp-streaks.active,
+.gp-streaks[style*='opacity']:not([style*='opacity: 0;']):not([style='opacity: 0']) {
+  visibility: visible;
   animation: gp-spin 0.5s steps(6) infinite;
 }
 
@@ -5987,9 +6003,9 @@ html.gp-lock body {
   align-items: flex-end;
   padding: 4px 10px;
   border-radius: 6px;
-  background: linear-gradient(180deg, rgba(14, 18, 23, 0.72), rgba(7, 9, 12, 0.6));
+  background: rgba(9, 13, 18, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-right: 3px solid var(--accent);
-  backdrop-filter: blur(6px);
   line-height: 1.15;
 }
 
@@ -6213,7 +6229,7 @@ html.gp-lock body {
 }
 
 .gp-stamina i[data-state='burn'] {
-  filter: brightness(1.4) saturate(1.3);
+  background: linear-gradient(90deg, #ffab4a, #fff078, #c8ff9e);
 }
 
 .gp-stamina i[data-state='empty'] {
@@ -6259,13 +6275,11 @@ html.gp-lock body {
   padding: 0 12px;
   border: 2px solid rgba(255, 255, 255, 0.45);
   border-radius: 42px;
-  background: rgba(6, 12, 16, 0.32);
+  background: rgba(9, 13, 18, 0.88);
   color: rgba(255, 255, 255, 0.75);
   font-size: 1.7rem;
   font-weight: 900;
   pointer-events: none;
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
 }
 
 .gp-stick-base i {
@@ -6285,7 +6299,7 @@ html.gp-lock body {
 
 .gp-stick.held .gp-stick-base {
   border-color: var(--accent);
-  background: rgba(6, 12, 16, 0.5);
+  background: rgba(9, 13, 18, 0.94);
 }
 
 .gp-stick.held .gp-stick-base i {
@@ -6302,14 +6316,12 @@ html.gp-lock body {
   height: 76px;
   border: 2px solid rgba(255, 255, 255, 0.55);
   border-radius: 50%;
-  background: rgba(6, 12, 16, 0.38);
+  background: rgba(9, 13, 18, 0.88);
   color: #fff;
   font: inherit;
   font-size: 1.7rem;
   font-weight: 900;
   touch-action: none;
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
 }
 
 .gp-pad button.held {
@@ -6357,15 +6369,13 @@ html.gp-lock body {
   display: grid;
   place-items: center;
   padding: 16px;
-  background: rgba(4, 8, 10, 0.55);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
+  background: rgba(4, 8, 10, 0.72);
   touch-action: auto;
   animation: gp-fade 0.25s ease both;
 }
 
 .gp-panel-wrap.results {
-  background: rgba(4, 8, 10, 0.35);
+  background: rgba(4, 8, 10, 0.5);
 }
 
 @keyframes gp-fade {
@@ -6755,11 +6765,13 @@ tr.ledger-red td:first-child {
 
 @keyframes live-ring {
   0% {
-    box-shadow: 0 0 0 0 rgba(46, 229, 157, 0.6);
+    transform: scale(1);
+    opacity: 0.75;
   }
   70%,
   100% {
-    box-shadow: 0 0 0 7px rgba(46, 229, 157, 0);
+    transform: scale(3);
+    opacity: 0;
   }
 }
 
@@ -7029,7 +7041,8 @@ tr.ledger-red td:first-child {
   .status-LIVE::before,
   .hero-flag.live::before,
   .hud-cams button.active::before,
-  .market-live {
+  .market-live,
+  .market-live::after {
     animation: none;
   }
   .race-row,

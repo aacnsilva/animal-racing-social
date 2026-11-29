@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { BetCard } from '../components/BetCard';
 import { ErrorNotice, Loading, Panel } from '../components/ui';
 import { api, ApiError, useSession } from '../lib/api';
 import { onBet, toast } from '../lib/app';
 import { friendlyError } from '../lib/errors';
-import { useAsync, useNow } from '../lib/hooks';
 import { useRaceInfos } from '../lib/raceCache';
 import { Link } from '../lib/router';
 import { visibleRaceBets } from '../lib/betDisplay';
@@ -16,18 +15,84 @@ import { MarketsPanel } from '../race/Markets';
 import { ReplayPlayback } from '../race/playback';
 import { RaceHeader } from '../race/RaceHeader';
 import { RaceResult } from '../race/RaceResult';
-import { RaceViewer, useReplayTick } from '../race/RaceViewer';
+import { preloadRaceScene, RaceViewer, useReplayTick } from '../race/RaceViewer';
 import { RaceFeed, Standings } from '../race/Standings';
 import { RaceStream } from '../race/stream';
 
 type Section = 'markets' | 'race' | 'result' | 'runners' | 'bets';
 
+const venueCache = new Map<string, Venue>();
+const venueInflight = new Map<string, Promise<Venue>>();
+
+function fetchVenue(venueId: string, venueVersion: number): Promise<Venue> {
+  const key = `${venueId}@${venueVersion}`;
+  const cached = venueCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  const existing = venueInflight.get(key);
+  if (existing) return existing;
+  const pending = api<Venue>(`/v1/venues/${venueId}?version=${venueVersion}`)
+    .then((venue) => {
+      venueCache.set(key, venue);
+      venueInflight.delete(key);
+      return venue;
+    })
+    .catch((error) => {
+      venueInflight.delete(key);
+      throw error;
+    });
+  venueInflight.set(key, pending);
+  return pending;
+}
+
+function useCachedVenue(venueId: string | undefined, venueVersion: number | undefined): Venue | null {
+  const key = venueId && venueVersion !== undefined ? `${venueId}@${venueVersion}` : null;
+  const cached = key ? (venueCache.get(key) ?? null) : null;
+  const [loaded, setLoaded] = useState<{ key: string; venue: Venue } | null>(null);
+  useEffect(() => {
+    if (!key || !venueId || venueVersion === undefined || venueCache.has(key)) return undefined;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const venue = await fetchVenue(venueId, venueVersion);
+        if (!cancelled) setLoaded({ key, venue });
+      } catch {
+        return;
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [key, venueId, venueVersion]);
+  if (cached) return cached;
+  return loaded?.key === key ? loaded.venue : null;
+}
+
+function useBeforeDeadline(deadlineIso: string | undefined, active: boolean): boolean {
+  const deadline = deadlineIso ? Date.parse(deadlineIso) : Number.NaN;
+  const [closedFor, setClosedFor] = useState<string | null>(null);
+  useEffect(() => {
+    if (!active || !deadlineIso || !Number.isFinite(deadline)) return undefined;
+    const remaining = deadline - Date.now();
+    const delay = remaining <= 0 ? 0 : Math.min(remaining + 50, 2_147_483_647);
+    const timer = setTimeout(() => setClosedFor(deadlineIso), delay);
+    return () => clearTimeout(timer);
+  }, [deadlineIso, deadline, active]);
+  return active && Number.isFinite(deadline) && closedFor !== deadlineIso;
+}
+
 export function RacePage({ id }: { id: string }) {
   const session = useSession();
   const ready = session.status !== 'loading';
-  const userKey = session.user?.userId ?? 'anon';
-  const [owned, setOwned] = useState(() => ({ userKey, stream: new RaceStream(id) }));
-  if (owned.userKey !== userKey) setOwned({ userKey, stream: new RaceStream(id) });
+  const userKey = ready ? (session.user?.userId ?? 'anon') : null;
+  const [owned, setOwned] = useState<{ userKey: string | null; stream: RaceStream }>(() => ({
+    userKey,
+    stream: new RaceStream(id),
+  }));
+  if (userKey !== null && owned.userKey !== userKey) {
+    if (owned.userKey === null) setOwned({ userKey, stream: owned.stream });
+    else setOwned({ userKey, stream: new RaceStream(id) });
+  }
   const stream = owned.stream;
   const state = useSyncExternalStore(stream.subscribe, stream.getState);
   const [failure, setFailure] = useState<{ stream: RaceStream; notFound: boolean; error: unknown } | null>(null);
@@ -40,7 +105,10 @@ export function RacePage({ id }: { id: string }) {
   const [section, setSection] = useState<Section | null>(null);
   const [focus, setFocus] = useState<{ raceId: string; entrantId: string } | null>(null);
   const viewerAnchor = useRef<HTMLDivElement>(null);
-  const now = useNow(1000);
+
+  useEffect(() => {
+    void preloadRaceScene().catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (!ready) return undefined;
@@ -48,22 +116,19 @@ export function RacePage({ id }: { id: string }) {
     return () => stream.stop();
   }, [stream, ready]);
 
-  const authed = session.status === 'authed';
   useEffect(() => {
-    if (!ready) return undefined;
     let cancelled = false;
     const load = async () => {
       try {
-        const [race, markets, bets] = await Promise.all([
-          api<Race>(`/v1/races/${id}`),
+        const racePromise = api<Race>(`/v1/races/${id}`).then((loadedRace) => {
+          void fetchVenue(loadedRace.venueId, loadedRace.venueVersion).catch(() => undefined);
+          return loadedRace;
+        });
+        const [loadedRace, markets] = await Promise.all([
+          racePromise,
           api<Market[]>(`/v1/races/${id}/markets`).catch(() => null),
-          authed
-            ? api<Page<Bet>>(`/v1/me/bets?raceId=${id}&limit=50`)
-                .then((p) => p.items)
-                .catch(() => null)
-            : Promise.resolve(null),
         ]);
-        if (!cancelled) stream.seed(race, markets, bets);
+        if (!cancelled) stream.seed(loadedRace, markets, null);
       } catch (error) {
         if (cancelled) return;
         if (error instanceof ApiError && (error.status === 404 || error.code === 'VALIDATION_FAILED'))
@@ -75,7 +140,25 @@ export function RacePage({ id }: { id: string }) {
     return () => {
       cancelled = true;
     };
-  }, [stream, ready, id, authed]);
+  }, [stream, id]);
+
+  const authed = session.status === 'authed';
+  useEffect(() => {
+    if (!ready || !authed) return undefined;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const page = await api<Page<Bet>>(`/v1/me/bets?raceId=${id}&limit=50`);
+        if (!cancelled) stream.seedBets(page.items);
+      } catch {
+        return;
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [stream, ready, authed, id]);
 
   useEffect(() => onBet((bet) => stream.upsertBet(bet)), [stream]);
 
@@ -99,26 +182,36 @@ export function RacePage({ id }: { id: string }) {
   }, [raceStatus, hasResults, stream, id]);
 
   const race = state.race;
-  const venue = useAsync<Venue | null>(
-    () => (race ? api<Venue>(`/v1/venues/${race.venueId}?version=${race.venueVersion}`) : Promise.resolve(null)),
-    [race?.venueId, race?.venueVersion],
-  );
+  const venue = useCachedVenue(race?.venueId, race?.venueVersion);
+  const preCloseOpen = useBeforeDeadline(race?.bettingClosesAt, race?.status === 'OPEN');
 
-  const otherRaceIds = state.myBets
-    .flatMap((bet) => bet.legs.map((leg) => leg.raceId))
-    .filter((raceId) => raceId !== id);
+  const otherRaceIds = useMemo(
+    () => state.myBets.flatMap((bet) => bet.legs.map((leg) => leg.raceId)).filter((raceId) => raceId !== id),
+    [state.myBets, id],
+  );
   const otherRaces = useRaceInfos(otherRaceIds);
   const replayTick = useReplayTick(replay);
   const displayTick: RaceTick | null = replay ? replayTick : state.tick;
 
   const onPick = useCallback((selection: SlipSelection) => setSlip(selection), []);
 
-  const watchReplay = async () => {
-    if (!race) return;
+  const raceId = race?.id ?? null;
+  const raceTickMs = race?.tickMs ?? 250;
+
+  const chooseFocus = useCallback(
+    (entrantId: string | null) => {
+      if (!raceId) return;
+      setFocus(entrantId ? { raceId, entrantId } : null);
+    },
+    [raceId],
+  );
+
+  const watchReplay = useCallback(async () => {
+    if (!raceId) return;
     setReplayLoading(true);
     try {
-      const ticks = await api<RaceTick[]>(`/v1/races/${race.id}/ticks`);
-      const playback = new ReplayPlayback(ticks, race.tickMs);
+      const ticks = await api<RaceTick[]>(`/v1/races/${raceId}/ticks`);
+      const playback = new ReplayPlayback(ticks, raceTickMs);
       setReplay(playback);
       playback.play();
       (viewerAnchor.current?.firstElementChild ?? viewerAnchor.current)?.scrollIntoView({
@@ -130,7 +223,18 @@ export function RacePage({ id }: { id: string }) {
     } finally {
       setReplayLoading(false);
     }
-  };
+  }, [raceId, raceTickMs]);
+
+  const onWatchReplay = useCallback(() => {
+    void watchReplay();
+  }, [watchReplay]);
+
+  const onExitReplay = useCallback(() => {
+    setReplay((current) => {
+      current?.pause();
+      return null;
+    });
+  }, []);
 
   if (notFound) {
     return (
@@ -146,7 +250,7 @@ export function RacePage({ id }: { id: string }) {
   }
   if (!race) return loadError ? <ErrorNotice error={loadError} /> : <Loading label="Loading race…" />;
 
-  const bettingOpen = (race.status === 'OPEN' && now < Date.parse(race.bettingClosesAt)) || race.status === 'LIVE';
+  const bettingOpen = preCloseOpen || race.status === 'LIVE';
   const finished = race.status === 'FINISHED' || race.status === 'SETTLED';
   const entrants = race.entrants ?? [];
   const winMarket = state.markets.find((m) => m.type === 'FINISH_POSITION' && m.params.position === 1);
@@ -156,7 +260,6 @@ export function RacePage({ id }: { id: string }) {
   const activeSection = section ?? fallbackSection;
   const focusId =
     focus?.raceId === race.id && entrants.some((e) => e.entrantId === focus.entrantId) ? focus.entrantId : null;
-  const chooseFocus = (entrantId: string | null) => setFocus(entrantId ? { raceId: race.id, entrantId } : null);
   const sectionClass = (name: Section) => `race-section${activeSection === name ? '' : ' m-hide'}`;
   const sections: { id: Section; label: string; count?: number }[] = [
     ...(finished ? [{ id: 'result' as const, label: 'Result' }] : []),
@@ -168,7 +271,7 @@ export function RacePage({ id }: { id: string }) {
 
   return (
     <div className="race-page">
-      <RaceHeader race={race} venue={venue.data} connection={state.connection} now={now} />
+      <RaceHeader race={race} venue={venue} connection={state.connection} />
       {race.status === 'CANCELLED' && (
         <div className="notice warn" style={{ marginBottom: 16 }}>
           This race was cancelled ({race.cancelledReason ?? 'no reason given'}). All markets are void and stakes are
@@ -178,20 +281,16 @@ export function RacePage({ id }: { id: string }) {
       <div className="stage" ref={viewerAnchor}>
         <RaceViewer
           race={race}
-          venue={venue.data}
+          venue={venue}
           stream={stream}
           replay={replay}
           displayTick={displayTick}
           feed={state.feed}
-          now={now}
           replayLoading={replayLoading}
-          onWatchReplay={() => void watchReplay()}
+          onWatchReplay={onWatchReplay}
           focusId={focusId}
           onFocus={chooseFocus}
-          onExitReplay={() => {
-            replay?.pause();
-            setReplay(null);
-          }}
+          onExitReplay={onExitReplay}
         />
         <div className="race-tabs" role="tablist" aria-label="Race sections" data-testid="race-sections">
           {sections.map((item) => (
@@ -245,7 +344,7 @@ export function RacePage({ id }: { id: string }) {
                 raceId={race.id}
                 version={state.resultVersion}
                 entrants={entrants}
-                onWatchReplay={() => void watchReplay()}
+                onWatchReplay={onWatchReplay}
                 replayLoading={replayLoading}
               />
             </div>

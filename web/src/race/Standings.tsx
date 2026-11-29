@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Lane, Panel, Tabs } from '../components/ui';
 import { readLocal, writeLocal } from '../lib/hooks';
 import { fmtClock, fmtRaceTime } from '../lib/format';
@@ -122,36 +122,51 @@ function rowsFor(race: Race, tick: RaceTick | null, gapMode: GapMode, winMarket?
 }
 
 type Delta = { change: number; tick: number };
-type DeltaMemo = { tick: number; positions: Map<string, number>; deltas: Map<string, Delta> };
+type DeltaMemo = { raceId: string; tick: number; positions: Map<string, number>; deltas: Map<string, Delta> };
 
 const DELTA_HOLD_MS = 4000;
 
-function usePositionDeltas(tick: RaceTick | null, tickMs: number): Map<string, number> {
-  const [memo, setMemo] = useState<DeltaMemo>(() => ({ tick: -1, positions: new Map(), deltas: new Map() }));
-  const hold = Math.max(1, Math.round(DELTA_HOLD_MS / Math.max(1, tickMs)));
-  const current = tick?.tick ?? -1;
-  if (tick && current !== memo.tick) {
-    const positions = new Map(tick.entrants.map((entry) => [entry.id, entry.pos]));
-    const deltas = current < memo.tick ? new Map<string, Delta>() : new Map(memo.deltas);
-    if (current > memo.tick) {
-      for (const [id, pos] of positions) {
-        const before = memo.positions.get(id);
-        if (before === undefined || before === pos) continue;
-        const prior = deltas.get(id);
-        const carried = prior && current - prior.tick <= hold ? prior.change : 0;
-        deltas.set(id, { change: carried + before - pos, tick: current });
-      }
+function computeNextMemo(prev: DeltaMemo, raceId: string, tick: RaceTick | null, hold: number): DeltaMemo {
+  if (!tick) return prev.raceId === raceId ? prev : { raceId, tick: -1, positions: new Map(), deltas: new Map() };
+  const current = tick.tick;
+  if (prev.raceId === raceId && current === prev.tick) return prev;
+  const positions = new Map(tick.entrants.map((entry) => [entry.id, entry.pos]));
+  const sameRace = prev.raceId === raceId;
+  const deltas = !sameRace || current < prev.tick ? new Map<string, Delta>() : new Map(prev.deltas);
+  if (sameRace && current > prev.tick) {
+    for (const [id, pos] of positions) {
+      const before = prev.positions.get(id);
+      if (before === undefined || before === pos) continue;
+      const prior = deltas.get(id);
+      const carried = prior && current - prior.tick <= hold ? prior.change : 0;
+      deltas.set(id, { change: carried + before - pos, tick: current });
     }
-    setMemo({ tick: current, positions, deltas });
   }
-  const visible = new Map<string, number>();
-  for (const [id, delta] of memo.deltas) {
-    if (delta.change !== 0 && current >= delta.tick && current - delta.tick <= hold) visible.set(id, delta.change);
-  }
-  return visible;
+  return { raceId, tick: current, positions, deltas };
 }
 
-export function Standings({
+function createDeltaTracker() {
+  let state: DeltaMemo = { raceId: '', tick: -1, positions: new Map(), deltas: new Map() };
+  return {
+    visible(raceId: string, tick: RaceTick | null, hold: number): Map<string, number> {
+      state = computeNextMemo(state, raceId, tick, hold);
+      const current = tick?.tick ?? -1;
+      const visible = new Map<string, number>();
+      for (const [id, delta] of state.deltas) {
+        if (delta.change !== 0 && current >= delta.tick && current - delta.tick <= hold) visible.set(id, delta.change);
+      }
+      return visible;
+    },
+  };
+}
+
+function usePositionDeltas(raceId: string, tick: RaceTick | null, tickMs: number): Map<string, number> {
+  const [tracker] = useState(createDeltaTracker);
+  const hold = Math.max(1, Math.round(DELTA_HOLD_MS / Math.max(1, tickMs)));
+  return tracker.visible(raceId, tick, hold);
+}
+
+function StandingsInner({
   race,
   tick,
   title,
@@ -174,7 +189,7 @@ export function Standings({
     writeLocal(GAP_MODE_KEY, mode);
   };
   const rows = rowsFor(race, tick, gapMode, winMarket);
-  const deltas = usePositionDeltas(tick, race.tickMs);
+  const deltas = usePositionDeltas(race.id, tick, race.tickMs);
   const showGapToggle = Boolean(tick?.entrants.length);
   return (
     <section className="card standings-panel">
@@ -237,7 +252,7 @@ export function Standings({
                     <span className="stamina" aria-hidden="true">
                       <i
                         style={{
-                          width: `${Math.max(0, Math.min(100, row.stamina))}%`,
+                          transform: `scaleX(${(Math.max(0, Math.min(100, row.stamina)) / 100).toFixed(3)})`,
                           background: row.stamina < 25 ? 'var(--warn)' : undefined,
                         }}
                       />
@@ -268,7 +283,9 @@ export function Standings({
   );
 }
 
-export function RaceFeed({ race, feed }: { race: Race; feed: FeedItem[] }) {
+export const Standings = memo(StandingsInner);
+
+function RaceFeedInner({ race, feed }: { race: Race; feed: FeedItem[] }) {
   const name = nameLookup(race.entrants);
   const items = feed.toReversed().slice(0, 40);
   return (
@@ -291,3 +308,9 @@ export function RaceFeed({ race, feed }: { race: Race; feed: FeedItem[] }) {
     </Panel>
   );
 }
+
+export const RaceFeed = memo(
+  RaceFeedInner,
+  (prev, next) =>
+    prev.feed === next.feed && prev.race.entrants === next.race.entrants && prev.race.tickMs === next.race.tickMs,
+);
