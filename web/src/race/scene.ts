@@ -105,7 +105,7 @@ export class RaceScene {
   private mode: CameraMode = 'follow';
   private focusId: string | null = null;
   private raf = 0;
-  private pending: THREE.Object3D[] = [];
+  private pending: THREE.Object3D[][] = [];
   private software: boolean;
   private compiling = false;
   private began = 0;
@@ -199,16 +199,21 @@ export class RaceScene {
     this.resizeObserver.observe(container);
     this.resize();
     if (software) {
+      const byMaterial = new Map<unknown, THREE.Object3D[]>();
       this.scene.traverse((object) => {
         if (
           object.visible &&
           (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Sprite)
         ) {
           object.visible = false;
-          this.pending.push(object);
+          const mat = object.material;
+          const key = Array.isArray(mat) ? object : mat;
+          const group = byMaterial.get(key);
+          if (group) group.push(object);
+          else byMaterial.set(key, [object]);
         }
       });
-      this.pending.reverse();
+      this.pending = [...byMaterial.values()].toReversed();
     } else {
       this.compiling = true;
       this.veiled = true;
@@ -633,8 +638,10 @@ export class RaceScene {
     }
     const began = performance.now();
     for (let i = 0; i < this.batch && this.pending.length; i += 1) {
-      const next = this.pending.pop();
-      if (next) next.visible = true;
+      const group = this.pending.pop();
+      if (group) {
+        for (const object of group) object.visible = true;
+      }
     }
     const rawDt = Math.max(0, (now - this.lastTime) / 1000);
     const dt = Math.min(0.1, rawDt);
