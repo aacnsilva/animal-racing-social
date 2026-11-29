@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { asyncProperty, property, type Source } from '../../../shared/testing/property.ts';
 import { decidePrice, type PricePolicy } from '../../src/domain/acceptance.ts';
-import { cashOutAmount, isValidStake, MAX_POINTS, payoutFor } from '../../src/domain/pricing.ts';
+import {
+  cashOutAmount,
+  harvilleProbability,
+  isValidStake,
+  MAX_POINTS,
+  payoutFor,
+  tricastPrice,
+} from '../../src/domain/pricing.ts';
 import { settings } from '../../src/lib/config.ts';
 import { ApiError, v } from '../../src/lib/http.ts';
 import type { Redis } from '../../src/lib/redis.ts';
@@ -60,10 +67,31 @@ void describe('live bets survive per-tick repricing (c1662d2)', () => {
       },
       ({ accepted, current }) => {
         const decision = decidePrice('NONE', accepted, current, 0);
-        if (Math.abs(current - accepted) < 0.005) assert.deepEqual(decision, { ok: true, lockedPrice: accepted });
+        if (Math.abs(current - accepted) < 0.005) assert.deepEqual(decision, { ok: true, lockedPrice: current });
         else assert.deepEqual(decision, { ok: false, reason: 'PRICE_CHANGED' });
       },
       { runs: 300 },
+    );
+  });
+
+  void it('never locks a price the book did not offer, whatever the client claims (B1)', () => {
+    property(
+      'locked price equals the current offer',
+      (source) => {
+        const offered = price(source);
+        const claimed = source.bool() ? offered + source.float(-0.0049, 0.0049) : source.float(1, 1100);
+        const policy = source.pick<PricePolicy>(['NONE', 'BETTER', 'ANY']);
+        const tolerance = source.bool() ? 0 : source.float(0.01, 0.3);
+        return { offered, claimed, policy, tolerance };
+      },
+      ({ offered, claimed, policy, tolerance }) => {
+        const decision = decidePrice(policy, claimed, offered, tolerance);
+        if (decision.ok) {
+          assert.equal(decision.lockedPrice, offered);
+          assert.ok(payoutFor(1_000_000, decision.lockedPrice) <= payoutFor(1_000_000, offered));
+        }
+      },
+      { runs: 2000 },
     );
   });
 
@@ -180,6 +208,34 @@ void describe('payouts never overflow BIGINT (22ae7a5)', () => {
           );
       },
       { runs: 800 },
+    );
+  });
+});
+
+void describe('tricast prices keep the house edge (E13)', () => {
+  void it('never offer EV above one against the joint frequency and never allow a profitable instant cash-out', () => {
+    property(
+      'tricast price respects the Monte Carlo joint and the Harville cash-out',
+      (source) => {
+        const runners = source.int(3, 10);
+        const ids = Array.from({ length: runners }, (_, index) => `e${index + 1}`);
+        const win = new Map(
+          ids.map((id) => [id, source.pick([0, 0.0001, 0.0002, source.float(0, 1), source.float(0, 0.01)])] as const),
+        );
+        const order = source.shuffle(ids).slice(0, 3);
+        const joint = source.pick([null, 0, source.float(0, 1), source.float(0, 0.02)]);
+        return { win, order, joint, margin: source.float(0, 0.2), stake: anyStake(source) };
+      },
+      ({ win, order, joint, margin, stake }) => {
+        const quote = tricastPrice(win, order, margin, joint);
+        assert.ok(quote.price >= 1 && quote.price <= 1000, `price ${quote.price}`);
+        if (joint !== null) assert.ok(joint * quote.price <= 1, `joint ${joint} x price ${quote.price}`);
+        const harville = harvilleProbability(win, order);
+        assert.ok(harville * quote.price <= 1, `harville ${harville} x price ${quote.price}`);
+        const instant = cashOutAmount(stake, [quote.price], [harville], settings.cashOutMargin);
+        assert.ok(instant <= stake, `stake ${stake} cashes out at ${instant} straight away`);
+      },
+      { runs: 2000 },
     );
   });
 });

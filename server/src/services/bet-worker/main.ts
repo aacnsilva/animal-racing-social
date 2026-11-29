@@ -6,15 +6,17 @@ import { walletApi } from '../../lib/internal.ts';
 import { payload, Topics, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
+import { holdRaceResults } from '../../lib/resultLock.ts';
 import { instruments } from '../../lib/instruments.ts';
 import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { activeSpan, gauge } from '../../lib/telemetry.ts';
 import { sleep } from '../../lib/time.ts';
 import { decidePrice, type PricePolicy } from '../../domain/acceptance.ts';
-import { combinedPrice, harvilleProbability, priceFromProbability } from '../../domain/pricing.ts';
+import { combinedPrice, tricastPrice } from '../../domain/pricing.ts';
 import { cashOutValue, loadLegs, type LegRow } from '../../read/cashout.ts';
 import { readPrice } from '../../read/prices.ts';
 import { liveTick } from '../../read/races.ts';
+import { jointTricastProbability } from '../../read/tricast.ts';
 
 type BetEvent = 'betRejected' | 'betAccepted' | 'cashOutRejected' | 'betCashedOut';
 
@@ -58,10 +60,13 @@ async function legDecision(
   let current: number;
   if (market.type === 'TRICAST') {
     const win = new Map(price.selections.map((selection) => [selection.entrantId, selection.probability]));
-    current = priceFromProbability(
-      harvilleProbability(win, (leg.tricast_order ?? []).map(entrantKey)),
+    const order = (leg.tricast_order ?? []).map(entrantKey);
+    current = tricastPrice(
+      win,
+      order,
       settings.oddsMargin,
-    );
+      await jointTricastProbability(db, leg.market_id, order),
+    ).price;
   } else {
     const selection = price.selections.find((s) => s.entrantId === entrantKey(leg.entrant_id ?? 0));
     if (!selection) return { ok: false, reason: 'MARKET_CLOSED' };
@@ -128,12 +133,22 @@ export async function processBet(runtime: Runtime, userId: string, betId: string
     throw error;
   }
   const lockedPrice = combinedPrice(legs.map((leg) => leg.locked_price ?? leg.accepted_price));
-  await tx(runtime.pool, async (client) => {
+  const outcome = await tx(runtime.pool, async (client) => {
+    await holdRaceResults(
+      client,
+      legs.map((leg) => leg.race_id),
+    );
+    const settled = await one(
+      client,
+      `SELECT 1 FROM market.markets WHERE market_id = ANY($1::bigint[]) AND status IN ('RESULTED', 'VOID') LIMIT 1`,
+      [legs.map((leg) => leg.market_id)],
+    );
+    if (settled) return 'MARKET_SETTLED';
     const updated = await client.query(
       `UPDATE betting.bets SET status = 'ACCEPTED', locked_price = $3, accepted_at = now() WHERE user_id = $1 AND bet_id = $2 AND status = 'PENDING'`,
       [userId, betId, lockedPrice],
     );
-    if (updated.rowCount === 0) return;
+    if (updated.rowCount === 0) return 'UNCHANGED';
     const first = legs[0];
     await publish(client, 'betAccepted', {
       betId,
@@ -150,7 +165,9 @@ export async function processBet(runtime: Runtime, userId: string, betId: string
       raceIds: legs.map((leg) => leg.race_id),
       seasonId: bet.season_id,
     });
+    return 'ACCEPTED';
   });
+  if (outcome === 'MARKET_SETTLED') return reject('MARKET_CLOSED');
   recordDecision(facts, 'accepted', 'none');
   instruments.pointsStaked().add(Number(bet.stake), { bet_type: facts.betType, phase: facts.phase });
   log.info('bet accepted', { betId, lockedPrice });

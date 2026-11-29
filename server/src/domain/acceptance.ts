@@ -14,7 +14,7 @@ export function decidePrice(
     return currentPrice >= floor ? { ok: true, lockedPrice: currentPrice } : { ok: false, reason: 'PRICE_CHANGED' };
   if (tolerance <= 0)
     return Math.abs(currentPrice - acceptedPrice) < 0.005
-      ? { ok: true, lockedPrice: acceptedPrice }
+      ? { ok: true, lockedPrice: currentPrice }
       : { ok: false, reason: 'PRICE_CHANGED' };
   const ceiling = acceptedPrice * (1 + tolerance) + 1e-9;
   return currentPrice >= floor && currentPrice <= ceiling

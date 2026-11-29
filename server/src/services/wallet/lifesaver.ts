@@ -29,7 +29,7 @@ async function current(
   const lastMove = await one(
     client,
     `SELECT type FROM wallet.ledger_entries WHERE user_id = $1 AND season_id = $2 AND amount <> 0
-      ORDER BY created_at DESC, entry_id DESC LIMIT 1`,
+      ORDER BY entry_id DESC LIMIT 1`,
     [userId, season.season_id],
   );
   return {

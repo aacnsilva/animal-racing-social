@@ -17,23 +17,54 @@ export function round4(value: number): number {
 }
 
 export function priceFromProbability(probability: number, margin: number, runs = 5000): number {
-  const floored = Math.max(probability, 0.5 / runs);
-  return Math.min(1000, Math.max(1.01, round2(1 / (floored * (1 + margin)))));
+  const floored = Math.min(1, Math.max(probability, 0.5 / runs));
+  const offered = Math.min(1000, Math.max(1.01, round2(1 / (floored * (1 + margin)))));
+  return floored * offered <= 1 ? offered : fairCeiling(floored);
+}
+
+function fairCeiling(probability: number): number {
+  const cents = Math.floor(100 / probability);
+  const price = probability * (cents / 100) > 1 ? (cents - 1) / 100 : cents / 100;
+  return Math.max(1, price);
+}
+
+function validOrder(win: Map<string, number>, order: readonly string[]): boolean {
+  return order.length === 3 && new Set(order).size === 3 && order.every((id) => win.has(id));
 }
 
 export function harvilleProbability(win: Map<string, number>, order: readonly string[]): number {
-  if (order.length !== 3 || new Set(order).size !== 3) return 0;
-  const [a, b, c] = order.map((id) => win.get(id) ?? 0);
-  if (a >= 1 || a + b >= 1) return 0;
-  return a * (b / (1 - a)) * (c / (1 - a - b));
+  if (!validOrder(win, order)) return 0;
+  const strength = (id: string) => {
+    const p = win.get(id) ?? 0;
+    return Number.isFinite(p) ? Math.max(0, p) : 0;
+  };
+  const placed = new Set<string>();
+  let probability = 1;
+  for (const id of order) {
+    const remaining = [...win.keys()].filter((other) => !placed.has(other));
+    const mass = remaining.reduce((sum, other) => sum + strength(other), 0);
+    probability *= mass > 0 ? Math.min(1, strength(id) / mass) : 1 / remaining.length;
+    placed.add(id);
+  }
+  return probability;
+}
+
+export function tricastProbability(
+  win: Map<string, number>,
+  order: readonly string[],
+  joint: number | null = null,
+): number {
+  if (!validOrder(win, order)) return 0;
+  return Math.max(harvilleProbability(win, order), Math.min(1, Math.max(0, joint ?? 0)));
 }
 
 export function tricastPrice(
   win: Map<string, number>,
   order: readonly string[],
   margin: number,
+  joint: number | null = null,
 ): { price: number; probability: number } {
-  const probability = harvilleProbability(win, order);
+  const probability = tricastProbability(win, order, joint);
   return { price: priceFromProbability(probability, margin, 5000), probability };
 }
 

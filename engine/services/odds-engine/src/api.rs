@@ -15,7 +15,7 @@ use tracing::Instrument;
 use tracing::field::Empty;
 
 use crate::Shared;
-use crate::pricing::{MarketKind, quote};
+use crate::pricing::{MarketKind, quote, tricast_orders};
 
 pub fn router(app: Shared) -> Router {
     Router::new()
@@ -68,11 +68,16 @@ fn priced_markets(
                 .filter_map(|entrant| {
                     let index = table.index_of(&entrant.entrant_id)?;
                     let (price, probability) = quote(*kind, table, index, margin);
-                    Some(serde_json::json!({
+                    let mut selection = serde_json::json!({
                         "entrantId": entrant.entrant_id,
                         "probability": probability,
                         "price": price,
-                    }))
+                    });
+                    if *kind == MarketKind::Tricast {
+                        selection["orders"] =
+                            serde_json::Value::Object(tricast_orders(table, index));
+                    }
+                    Some(selection)
                 })
                 .collect();
             let params = if market.params.is_null() {
@@ -174,4 +179,68 @@ async fn price_handler(
         app.settings.margin,
     );
     Ok(Json(serde_json::json!({ "runs": table.runs, "markets": markets })).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use race_engine_core::{Stats, Temperament};
+
+    use super::*;
+
+    fn slot(entrants: usize, first: usize, second: usize, third: usize) -> usize {
+        (first * entrants + second) * entrants + third
+    }
+
+    fn entrant(id: &str, lane: u32) -> EntrantInput {
+        EntrantInput {
+            entrant_id: id.into(),
+            animal_id: id.into(),
+            lane,
+            temperament: Temperament::Steady,
+            stats: Stats {
+                velocity: 15.0,
+                stamina: 70.0,
+                acceleration: 3.0,
+                consistency: 0.8,
+            },
+        }
+    }
+
+    #[test]
+    fn tricast_selections_carry_their_joint_order_probabilities_e13() {
+        let entrants = vec![entrant("e1", 1), entrant("e2", 2), entrant("e3", 3)];
+        let mut trifectas = vec![0.0; 27];
+        trifectas[slot(3, 0, 1, 2)] = 0.7;
+        trifectas[slot(3, 1, 0, 2)] = 0.3;
+        let table = ProbabilityTable {
+            entrant_ids: vec!["e1".into(), "e2".into(), "e3".into()],
+            runs: 1000,
+            positions: vec![
+                vec![0.7, 0.3, 0.0],
+                vec![0.3, 0.7, 0.0],
+                vec![0.0, 0.0, 1.0],
+            ],
+            lap_leaders: Vec::new(),
+            trifectas,
+            mean_finish_tick: 0.0,
+        };
+        let markets = vec![
+            MarketRequest {
+                kind: "TRICAST".into(),
+                params: serde_json::Value::Null,
+            },
+            MarketRequest {
+                kind: "FINISH_POSITION".into(),
+                params: serde_json::json!({ "position": 1 }),
+            },
+        ];
+        let kinds = vec![MarketKind::Tricast, MarketKind::FinishPosition(1)];
+        let priced = priced_markets(&markets, &kinds, &entrants, &table, 0.05);
+        let tricast = &priced[0]["selections"];
+        assert_eq!(tricast[0]["orders"], serde_json::json!({ "e2 e3": 0.7 }));
+        assert_eq!(tricast[1]["orders"], serde_json::json!({ "e1 e3": 0.3 }));
+        assert_eq!(tricast[2]["orders"], serde_json::json!({}));
+        assert_eq!(tricast[2]["probability"], serde_json::json!(0.0005));
+        assert!(priced[1]["selections"][0].get("orders").is_none());
+    }
 }

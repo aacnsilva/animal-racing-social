@@ -134,6 +134,7 @@ export class Room {
       existing.connected = true;
       existing.name = name;
       this.emptySince = null;
+      this.ensureHost();
       return null;
     }
     const slot = this.freeSlot();
@@ -153,7 +154,13 @@ export class Room {
     });
     this.emptySince = null;
     this.clampBots();
+    this.ensureHost();
     return null;
+  }
+
+  private ensureHost(): void {
+    const connected = [...this.players.values()].filter((p) => p.connected).toSorted((a, b) => a.slot - b.slot);
+    if (connected.length > 0 && !connected.some((p) => p.id === this.hostId)) this.hostId = connected[0].id;
   }
 
   leave(id: string, now: number): void {
@@ -165,12 +172,11 @@ export class Room {
       player.connected = false;
       player.sample = null;
     } else this.players.delete(id);
-    const connected = [...this.players.values()].filter((p) => p.connected).toSorted((a, b) => a.slot - b.slot);
-    if (connected.length === 0) {
+    if (![...this.players.values()].some((p) => p.connected)) {
       this.emptySince = now;
       return;
     }
-    if (!connected.some((p) => p.id === this.hostId)) this.hostId = connected[0].id;
+    this.ensureHost();
   }
 
   private clampBots(): void {

@@ -273,6 +273,7 @@ pub struct ProbabilityCounter {
     runs: u32,
     position_counts: Vec<u32>,
     lap_counts: Vec<u32>,
+    trifecta_counts: Vec<u32>,
     finish_tick_sum: f64,
 }
 
@@ -284,6 +285,7 @@ impl ProbabilityCounter {
             runs: 0,
             position_counts: vec![0; entrants * entrants],
             lap_counts: vec![0; laps * entrants],
+            trifecta_counts: vec![0; if entrants >= 3 { entrants.pow(3) } else { 0 }],
             finish_tick_sum: 0.0,
         }
     }
@@ -292,6 +294,13 @@ impl ProbabilityCounter {
         self.runs += 1;
         for (rank, index) in outcome.official.iter().enumerate() {
             self.position_counts[*index * self.entrants + rank] += 1;
+        }
+        if let [first, second, third, ..] = outcome.official.as_slice()
+            && let Some(count) = self
+                .trifecta_counts
+                .get_mut((first * self.entrants + second) * self.entrants + third)
+        {
+            *count += 1;
         }
         for (lap, leader) in outcome.lap_leaders.iter().enumerate().take(self.laps) {
             if let Some(index) = leader {
@@ -307,6 +316,9 @@ impl ProbabilityCounter {
             *mine += *theirs;
         }
         for (mine, theirs) in self.lap_counts.iter_mut().zip(&other.lap_counts) {
+            *mine += *theirs;
+        }
+        for (mine, theirs) in self.trifecta_counts.iter_mut().zip(&other.trifecta_counts) {
             *mine += *theirs;
         }
         self.finish_tick_sum += other.finish_tick_sum;
@@ -330,11 +342,17 @@ impl ProbabilityCounter {
                     .collect()
             })
             .collect();
+        let trifectas = self
+            .trifecta_counts
+            .iter()
+            .map(|count| f64::from(*count) / runs)
+            .collect();
         ProbabilityTable {
             entrant_ids,
             runs: self.runs,
             positions,
             lap_leaders,
+            trifectas,
             mean_finish_tick: self.finish_tick_sum / runs,
         }
     }
@@ -346,6 +364,7 @@ pub struct ProbabilityTable {
     pub runs: u32,
     pub positions: Vec<Vec<f64>>,
     pub lap_leaders: Vec<Vec<f64>>,
+    pub trifectas: Vec<f64>,
     pub mean_finish_tick: f64,
 }
 
@@ -367,6 +386,20 @@ impl ProbabilityTable {
 
     pub fn win(&self, entrant: usize) -> f64 {
         self.finish_position(entrant, 1)
+    }
+
+    pub fn trifecta(&self, first: usize, second: usize, third: usize) -> f64 {
+        let entrants = self.positions.len();
+        if first == second || first == third || second == third || third >= entrants {
+            return 0.0;
+        }
+        if first >= entrants || second >= entrants {
+            return 0.0;
+        }
+        self.trifectas
+            .get((first * entrants + second) * entrants + third)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     pub fn top_n(&self, entrant: usize, n: u32) -> f64 {

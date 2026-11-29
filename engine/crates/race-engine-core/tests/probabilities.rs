@@ -162,3 +162,52 @@ fn live_favourites_are_priced_at_their_real_chance_and_leads_count() {
         "{written_off} of {clear_leads} runners 15 m clear at halfway priced under 5% to win"
     );
 }
+
+#[test]
+fn trifecta_joint_distribution_matches_the_position_marginals() {
+    let params = support::params();
+    let venue = support::venue("v_riverside_oval");
+    let field = support::varied_field("HORSE", 7, 5);
+    let plan = plan_race(&params, &venue, "HORSE", "STANDARD", &field).expect("plan");
+    let race = PreparedRace::new(&params, &venue, "HORSE", plan.laps, &field).expect("race");
+    let table = estimate_probabilities(&race, None, 1200, 3, [4; 32]).expect("estimate");
+    let count = field.len();
+    let mut total = 0.0;
+    for first in 0..count {
+        let mut as_first = 0.0;
+        for second in 0..count {
+            for third in 0..count {
+                let p = table.trifecta(first, second, third);
+                assert!((0.0..=1.0).contains(&p));
+                if first == second || first == third || second == third {
+                    assert!(p.abs() < f64::EPSILON);
+                }
+                as_first += p;
+            }
+        }
+        assert!((as_first - table.win(first)).abs() < 1e-9);
+        total += as_first;
+    }
+    assert!((total - 1.0).abs() < 1e-9, "trifectas sum to {total}");
+    for place in 0..3_usize {
+        for entrant in 0..count {
+            let mut marginal = 0.0;
+            for a in 0..count {
+                for b in 0..count {
+                    let order = match place {
+                        0 => (entrant, a, b),
+                        1 => (a, entrant, b),
+                        _ => (a, b, entrant),
+                    };
+                    marginal += table.trifecta(order.0, order.1, order.2);
+                }
+            }
+            let expected = table.finish_position(entrant, u32::try_from(place + 1).expect("place"));
+            assert!(
+                (marginal - expected).abs() < 1e-9,
+                "entrant {entrant} place {place}: {marginal} vs {expected}"
+            );
+        }
+    }
+    assert!(table.trifecta(0, 1, count).abs() < f64::EPSILON);
+}

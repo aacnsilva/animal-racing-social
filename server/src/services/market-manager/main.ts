@@ -6,6 +6,7 @@ import { oddsEngine } from '../../lib/internal.ts';
 import { payload, Topics, type Payload, type PayloadOf } from '../../lib/kafka.ts';
 import { log } from '../../lib/log.ts';
 import { enqueue } from '../../lib/outbox.ts';
+import { lockRaceResults } from '../../lib/resultLock.ts';
 import { marketTransition } from '../../lib/instruments.ts';
 import { bootstrap, type Runtime } from '../../lib/runtime.ts';
 import { withSpan } from '../../lib/telemetry.ts';
@@ -238,7 +239,7 @@ export class MarketManager {
         );
         for (const selection of priced.markets[index]?.selections ?? []) {
           await client.query(
-            `INSERT INTO market.selections (selection_id, market_id, race_id, entrant_id, price, probability, price_version) VALUES ($1, $2, $3, $4, $5, $6, 1)`,
+            `INSERT INTO market.selections (selection_id, market_id, race_id, entrant_id, price, probability, price_version, tricast_orders) VALUES ($1, $2, $3, $4, $5, $6, 1, $7)`,
             [
               newId(0),
               marketId,
@@ -246,6 +247,7 @@ export class MarketManager {
               entrantNumber(selection.entrantId),
               selection.price,
               Math.min(1, Math.max(0, selection.probability)),
+              selection.orders === undefined ? null : JSON.stringify(selection.orders),
             ],
           );
         }
@@ -383,6 +385,7 @@ export class MarketManager {
         ? []
         : winners.map((entrant) => byEntrant.get(entrant)).filter((id): id is string => Boolean(id));
     const resultOrder = market.type === 'TRICAST' ? winners : [];
+    await lockRaceResults(client, raceId);
     await client.query(
       `UPDATE market.markets SET status = 'RESULTED', result = $2, closed_at = coalesce(closed_at, now()), resulted_at = now(), suspend_reason = NULL WHERE market_id = $1`,
       [market.market_id, JSON.stringify({ winning, order: resultOrder, winningEntrants: winners })],
@@ -397,6 +400,7 @@ export class MarketManager {
   }
 
   async voidMarket(client: Client, raceId: string, marketId: string, reason: string): Promise<void> {
+    await lockRaceResults(client, raceId);
     const before = await one(client, 'SELECT type, status FROM market.markets WHERE market_id = $1', [marketId]);
     await client.query(
       `UPDATE market.markets SET status = 'VOID', closed_at = coalesce(closed_at, now()), suspend_reason = NULL WHERE market_id = $1`,

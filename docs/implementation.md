@@ -182,7 +182,8 @@ failure and resumes from wall-clock time.
 
 - `POST /internal/price` `{ venueId, venueVersion, species, laps, engineVersion, entrants: [EntrantInput], runs?, markets: [{ type, params }] }`
   → `{ runs, markets: [{ type, params, selections: [{ entrantId, probability, price }] }] }` (same order as requested;
-  TRICAST returns win probabilities, used for Harville tricast pricing).
+  TRICAST selections also carry `orders: { "<second> <third>": p }`, the Monte Carlo frequency of every finish order
+  that starts with that entrant, stored in `market.selections.tricast_orders`).
 
 **wallet** (`:3002`)
 
@@ -197,8 +198,15 @@ failure and resumes from wall-clock time.
 ## 7. Pricing
 
 `price = clamp(round2(1 / (p × (1 + margin))), 1.01, 1000)`, `margin =
-ODDS_MARGIN` (0.05). Probabilities are floored at `0.5 / runs`. Tricast:
-Harville from win probabilities, `P(a,b,c) = pa · pb/(1−pa) · pc/(1−pa−pb)`.
+ODDS_MARGIN` (0.05). Probabilities are floored at `0.5 / runs`. When the
+clamped price would give `p × price > 1` (near-certain selections, `p > 1/1.01`,
+or a very small margin), the price drops to the largest whole cent with
+`p × price ≤ 1`, never below 1.00. Tricast: `P(a,b,c) = max(joint, harville)`,
+where `joint` is the Monte Carlo frequency of the exact order and `harville` is
+Harville over the win probabilities normalised to sum to 1 (a stage whose
+remaining runners never won splits evenly). Taking the larger keeps the margin
+under the engine's model and keeps an instant tricast cash-out, which values
+the leg with Harville, below the stake.
 Cash-out: `floor(stake × Π lockedPrice × Π pNow × (1 − CASHOUT_MARGIN))`.
 
 ## 8. Redis
