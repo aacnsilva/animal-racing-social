@@ -80,14 +80,17 @@ function programmeJson(row: Row) {
   };
 }
 
-function parseVenue(body: Record<string, unknown>) {
+export function parseVenue(body: Record<string, unknown>) {
   const segments = v.arr(body.segments, 'segments', { min: 2, max: 40 }).map((raw, index) => {
     const field = `segments[${index}]`;
     const segment = v.obj(raw, field);
     const type = v.oneOf(segment.type, `${field}.type`, SEGMENTS);
     if (type === 'CURVE') {
       const radius = v.num(segment.radius, `${field}.radius`, { min: 10, max: 200 });
-      return { type, radius, angle: v.num(segment.angle, `${field}.angle`, { min: -360, max: 360 }) };
+      const angle = v.num(segment.angle, `${field}.angle`, { min: 0, max: 360 });
+      if (angle <= 0)
+        throw new ApiError(422, 'VALIDATION_FAILED', `${field}.angle: must be > 0`, { field: `${field}.angle` });
+      return { type, radius, angle };
     }
     const length = v.num(segment.length, `${field}.length`, { min: 5, max: 1000 });
     if (type === 'STRAIGHT') return { type, length };
@@ -99,7 +102,7 @@ function parseVenue(body: Record<string, unknown>) {
   if (lapsRange[0] > lapsRange[1]) throw new ApiError(422, 'VALIDATION_FAILED', 'lapsRange must be ascending');
   const lapLength = segments.reduce((sum, segment) => {
     const s = segment as { radius?: number; angle?: number; length?: number };
-    return sum + (s.radius !== undefined ? (s.radius * Math.abs(s.angle ?? 0) * Math.PI) / 180 : (s.length ?? 0));
+    return sum + (s.radius !== undefined ? (s.radius * (s.angle ?? 0) * Math.PI) / 180 : (s.length ?? 0));
   }, 0);
   return {
     name: v.str(body.name, 'name', { max: 60 }),

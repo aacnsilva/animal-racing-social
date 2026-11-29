@@ -87,7 +87,7 @@ export const raceEngine = {
 export type PricedMarket = {
   type: string;
   params: Record<string, number>;
-  selections: { entrantId: string; probability: number; price: number }[];
+  selections: { entrantId: string; probability: number; price: number; orders?: Record<string, number> }[];
 };
 
 export const oddsEngine = {

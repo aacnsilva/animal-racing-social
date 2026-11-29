@@ -105,3 +105,51 @@ void describe('the multiplayer countdown waits for every racer to load (d870ab5)
     );
   });
 });
+
+void describe('an arcade room always has a host who is in the room (A3)', () => {
+  void it('hands the host to the newcomer when the host left before anyone else arrived', () => {
+    const room = new Room('ABCDE', 'A', 0);
+    room.join('A', 'Alice', 'HORSE');
+    room.leave('A', 1000);
+    assert.equal(room.join('B', 'Bob', 'SHARK'), null);
+    assert.equal(room.hostId, 'B');
+    assert.equal(room.configure('B', { laps: 2 }), null);
+    assert.equal(
+      room.start('B', 2000, () => 0.5),
+      null,
+    );
+    assert.equal(room.phase, 'LOADING');
+  });
+
+  void it('keeps the host on any connected player across joins, leaves and races', () => {
+    property(
+      'host is a connected member whenever anyone is connected',
+      (source) => ({
+        script: source.array(1, 60, (inner) => ({
+          kind: inner.pick(['join', 'join', 'leave', 'start', 'tick'] as const),
+          player: `p${inner.int(0, 5)}`,
+          ms: inner.int(1, 40_000),
+        })),
+      }),
+      ({ script }) => {
+        let now = 0;
+        const room = new Room('ABCDE', 'p0', now);
+        room.join('p0', 'p0', 'HORSE');
+        for (const step of script) {
+          now += step.ms;
+          if (step.kind === 'join') room.join(step.player, step.player, 'HORSE');
+          else if (step.kind === 'leave') room.leave(step.player, now);
+          else if (step.kind === 'start') room.start(room.hostId, now, () => 0.5);
+          else room.tick(now);
+          const connected = [...room.players.values()].filter((player) => player.connected);
+          if (connected.length > 0)
+            assert.ok(
+              connected.some((player) => player.id === room.hostId),
+              `host ${room.hostId} is not among connected ${connected.map((player) => player.id).join(',')}`,
+            );
+        }
+      },
+      { runs: 600 },
+    );
+  });
+});

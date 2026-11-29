@@ -301,6 +301,8 @@ quote: `POST /markets/{id}/quotes { order: [a,b,c] }`.
   with hidden form, pace and pacing error conditioned on the revealed state
   (`race-engine.md` §3), so `p` matches how often outcomes actually happen.
 - `price = 1 / (p × (1 + margin))`, `margin ≈ 5%`, clamped to [1.01, 1000].
+  A selection is never offered above fair odds (`p × price ≤ 1`): when 1.01
+  would beat the model (`p > 1/1.01`) it is offered at 1.00.
 - Every price change bumps the market's `priceVersion`.
 
 ## 6. Bets

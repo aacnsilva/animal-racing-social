@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createPool, tx } from '../../../server/src/lib/db.ts';
-import { applyChange } from '../../../server/src/services/wallet/ledger.ts';
+import { applyChange, refundRejectedStake } from '../../../server/src/services/wallet/ledger.ts';
 
 process.env.WALLET_URL = 'http://127.0.0.1:39111';
 const { processBet } = await import('../../../server/src/services/bet-worker/main.ts');
@@ -87,5 +87,8 @@ server.close();
 console.log('bet', (await q('SELECT status, locked_price FROM betting.bets WHERE bet_id = 40')).rows[0]);
 console.log('leg', (await q('SELECT status FROM betting.bet_legs WHERE bet_id = 40')).rows[0]);
 console.log('market', (await q('SELECT status FROM market.markets WHERE market_id = 20')).rows[0]);
+console.log('wallet', (await q('SELECT balance, open_stake FROM wallet.wallets WHERE user_id = 7')).rows[0]);
+const refunded = await tx(pool, (c) => refundRejectedStake(c, '7', '40'));
+console.log('wallet consumer refund of the rejected stake applied:', refunded);
 console.log('wallet', (await q('SELECT balance, open_stake FROM wallet.wallets WHERE user_id = 7')).rows[0]);
 await pool.end();

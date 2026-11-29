@@ -3,8 +3,11 @@ import { describe, it } from 'node:test';
 import { decidePrice } from '../src/domain/acceptance.ts';
 
 void describe('decidePrice', () => {
-  void it('NONE accepts only an unchanged price and locks the accepted price', () => {
+  void it('NONE accepts only an unchanged price and locks the offered price', () => {
     assert.deepEqual(decidePrice('NONE', 4.2, 4.2), { ok: true, lockedPrice: 4.2 });
+    assert.deepEqual(decidePrice('NONE', 1000.0049, 1000), { ok: true, lockedPrice: 1000 });
+    assert.deepEqual(decidePrice('NONE', 1.0149, 1.01), { ok: true, lockedPrice: 1.01 });
+    assert.deepEqual(decidePrice('NONE', 3.1951, 3.2), { ok: true, lockedPrice: 3.2 });
     assert.deepEqual(decidePrice('NONE', 4.2, 4.5), { ok: false, reason: 'PRICE_CHANGED' });
     assert.deepEqual(decidePrice('NONE', 4.2, 3.9), { ok: false, reason: 'PRICE_CHANGED' });
   });

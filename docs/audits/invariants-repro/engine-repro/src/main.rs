@@ -64,9 +64,8 @@ fn price_floor_ev() {
     }
     let threshold = (1..=1_000_000u32)
         .map(|k| f64::from(k) / 1_000_000.0)
-        .find(|p| p * price(*p, 0.05) > 1.0)
-        .unwrap();
-    println!("smallest p (1e-6 grid) with p*price(p,0.05) > 1: {threshold}");
+        .find(|p| p * price(*p, 0.05) > 1.0);
+    println!("smallest p (1e-6 grid) with p*price(p,0.05) > 1: {threshold:?}");
     let combo: f64 = (0..8).map(|_| 0.999 * price(0.999, 0.05)).product();
     println!("8-leg combo of p=0.999 legs at {} each: EV per point staked = {combo:.5}", price(0.999, 0.05));
 }
@@ -193,20 +192,34 @@ fn prerace_outsider() {
     }
 }
 
-fn tricast_field() {
-    println!("== tricast: two dominant runners, stored (floored) win probabilities vs exact trifecta frequency ==");
+fn harville(win: &[f64], order: [usize; 3]) -> f64 {
+    let total: f64 = win.iter().sum();
+    let mut p = 1.0;
+    let mut used = 0.0;
+    for (stage, &pick) in order.iter().enumerate() {
+        let mass = total - used;
+        let left = (win.len() - stage) as f64;
+        p *= if mass > 0.0 { win[pick] / mass } else { 1.0 / left };
+        used += win[pick];
+    }
+    p
+}
+
+fn tricast_model(table: &race_engine_core::ProbabilityTable, win: &[f64], order: [usize; 3]) -> f64 {
+    let exact = pricing::round_probability(table.trifecta(order[0], order[1], order[2]));
+    exact.max(harville(win, order))
+}
+
+fn tricast_scenario(name: &str, venue_id: &str, entrants: Vec<EntrantInput>, seed: u8) {
     let params = default_params().unwrap();
     let venues = parse_venues(VENUES).unwrap();
-    let venue = venues.iter().find(|v| v.id == "v_jungle_marathon").unwrap();
-    let mut entrants = field(6, 0.0);
-    for (i, e) in entrants.iter_mut().enumerate() {
-        e.stats = if i < 2 { Stats { velocity: 16.1, stamina: 95.0, acceleration: 4.2, consistency: 0.95 } } else { Stats { velocity: 13.9, stamina: 55.0, acceleration: 2.6, consistency: 0.6 } };
-    }
+    let venue = venues.iter().find(|v| v.id == venue_id).unwrap();
+    let n = entrants.len();
     let race = PreparedRace::new(&params, venue, "HORSE", venue.laps_range[0], &entrants).unwrap();
-    let table = estimate_probabilities(&race, None, 5000, 4, [13u8; 32]).unwrap();
-    let stored: Vec<f64> = (0..6).map(|e| pricing::round_probability(floor_probability(MarketKind::Tricast.probability(&table, e), table.runs))).collect();
-    println!("STORED_WIN {}", serde_json::to_string(&stored).unwrap());
-    let mut rng = race_engine_core::fast_rng([21u8; 32]);
+    let table = estimate_probabilities(&race, None, 5000, 4, [seed; 32]).unwrap();
+    let stored: Vec<f64> = (0..n).map(|e| pricing::quote(MarketKind::Tricast, &table, e, 0.05).1).collect();
+    println!("{name}: STORED_WIN {}", serde_json::to_string(&stored).unwrap());
+    let mut rng = race_engine_core::fast_rng([seed.wrapping_add(8); 32]);
     let runs = 20000;
     let mut counts = std::collections::HashMap::new();
     for _ in 0..runs {
@@ -215,9 +228,46 @@ fn tricast_field() {
     }
     let mut top: Vec<_> = counts.into_iter().collect();
     top.sort_by(|a, b| b.1.cmp(&a.1));
-    for ((a, b, c), n) in top.iter().take(4) {
-        println!("TRIFECTA e{} e{} e{} {:.4}", a + 1, b + 1, c + 1, f64::from(*n) / f64::from(runs));
+    let mut worst = (0.0_f64, String::new());
+    for ((a, b, c), hits) in &top {
+        let freq = f64::from(*hits) / f64::from(runs);
+        let model = tricast_model(&table, &stored, [*a, *b, *c]);
+        let quoted = price(floor_probability(model, 5000), 0.05);
+        let ev = freq * quoted;
+        if *hits >= 200 && ev > worst.0 {
+            worst = (ev, format!("e{} e{} e{} freq {freq:.4} model {model:.4} price {quoted}", a + 1, b + 1, c + 1));
+        }
     }
+    for ((a, b, c), hits) in top.iter().take(4) {
+        let freq = f64::from(*hits) / f64::from(runs);
+        let model = tricast_model(&table, &stored, [*a, *b, *c]);
+        let quoted = price(floor_probability(model, 5000), 0.05);
+        let joint = pricing::round_probability(table.trifecta(*a, *b, *c));
+        println!("TRIFECTA e{} e{} e{} engine {freq:.4} joint {joint:.4} model {model:.4} price {quoted} EV {:.3}", a + 1, b + 1, c + 1, freq * quoted);
+    }
+    println!("{name}: max EV over orders seen >= 200 times: {:.3} ({})", worst.0, worst.1);
+}
+
+fn tricast_field() {
+    println!("== tricast: engine trifecta frequency vs the quote route's max(Monte Carlo joint, Harville) model ==");
+    let prime = Stats { velocity: 16.1, stamina: 95.0, acceleration: 4.2, consistency: 0.95 };
+    let aged = Stats { velocity: 13.9, stamina: 55.0, acceleration: 2.6, consistency: 0.6 };
+    let mut dominant = field(6, 0.0);
+    for (i, e) in dominant.iter_mut().enumerate() {
+        e.stats = if i < 2 { prime } else { aged };
+    }
+    tricast_scenario("two dominant", "v_jungle_marathon", dominant, 13);
+    let mut reliable_third = field(6, 0.0);
+    for (i, e) in reliable_third.iter_mut().enumerate() {
+        e.stats = match i {
+            0 | 1 => prime,
+            2 => Stats { velocity: 15.2, stamina: 85.0, acceleration: 3.6, consistency: 0.9 },
+            _ => aged,
+        };
+    }
+    tricast_scenario("reliable third", "v_jungle_marathon", reliable_third, 17);
+    tricast_scenario("graded field", "v_riverside_oval", field(8, 1.5), 19);
+    tricast_scenario("even field", "v_meadow_dash", field(6, 0.0), 23);
 }
 
 fn price_grid() {

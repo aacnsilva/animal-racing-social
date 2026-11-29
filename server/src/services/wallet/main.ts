@@ -8,7 +8,7 @@ import { gauge, withSpan } from '../../lib/telemetry.ts';
 import { activeSeason } from '../../lib/seasons.ts';
 import { addDays, utcDay } from '../../lib/time.ts';
 import { ADMIN_POINT_KINDS, adminPointsDelta, adminPointsLedgerType } from '../../domain/adminPoints.ts';
-import { applyChange, ensureWallet, RECONCILIATION_SQL } from './ledger.ts';
+import { applyChange, ensureWallet, RECONCILIATION_SQL, refundRejectedStake } from './ledger.ts';
 import { lifesaverClaim, lifesaverStatus } from './lifesaver.ts';
 
 const reconciled = (name: string, description: string, unit: string, value: () => number) =>
@@ -184,6 +184,7 @@ export async function start(): Promise<void> {
         }),
       );
     },
+    betRejected: (rejected) => tx(pool, (client) => refundRejectedStake(client, rejected.userId, rejected.betId)),
     betCashedOut: (cashed) =>
       tx(pool, (client) =>
         applyChange(client, {

@@ -1,5 +1,5 @@
 import { settings } from '../../lib/config.ts';
-import { isUniqueViolation, many, one, tx } from '../../lib/db.ts';
+import { isUniqueViolation, many, one, tx, type Pool } from '../../lib/db.ts';
 import { accepted, ApiError, found, pathId, Reply, v, type Body, type Ctx, type Router } from '../../lib/http.ts';
 import { entrantKey, entrantNumber, newId, shardOf } from '../../lib/ids.ts';
 import { walletApi } from '../../lib/internal.ts';
@@ -7,21 +7,15 @@ import { payload, Topics } from '../../lib/kafka.ts';
 import { enqueue } from '../../lib/outbox.ts';
 import { getJson, setJson } from '../../lib/redis.ts';
 import { comboViolation } from '../../domain/combo.ts';
-import {
-  combinedPrice,
-  harvilleProbability,
-  isValidStake,
-  MAX_POINTS,
-  priceFromProbability,
-  tricastPrice,
-} from '../../domain/pricing.ts';
+import { combinedPrice, isValidStake, MAX_POINTS, tricastPrice } from '../../domain/pricing.ts';
 import { instruments } from '../../lib/instruments.ts';
 import { activeSpan } from '../../lib/telemetry.ts';
 import { loadBet } from '../../read/bets.ts';
-import { issueQuote, loadLegs, quoteStillValid } from '../../read/cashout.ts';
+import { issueQuote, loadLegs, quoteStillValid, type StoredQuote } from '../../read/cashout.ts';
 import { loadMarket } from '../../read/markets.ts';
 import { readPrice } from '../../read/prices.ts';
 import { liveState } from '../../read/races.ts';
+import { jointTricastProbability } from '../../read/tricast.ts';
 import { rateLimit, requireActiveUser, requireUser, type Deps } from './context.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -153,8 +147,9 @@ async function currentLegPrice(
   if (leg.tricastOrder) {
     const win = new Map(price.selections.map((selection) => [selection.entrantId, selection.probability]));
     const order = leg.tricastOrder.map(entrantKey);
-    const probability = harvilleProbability(win, order);
-    return { price: priceFromProbability(probability, settings.oddsMargin), priceVersion: price.version, probability };
+    const joint = await jointTricastProbability(deps.pool, leg.marketId, order);
+    const quote = tricastPrice(win, order, settings.oddsMargin, joint);
+    return { price: quote.price, priceVersion: price.version, probability: quote.probability };
   }
   const selection = price.selections.find((s) => s.entrantId === entrantKey(leg.entrantId ?? 0));
   if (!selection) throw new ApiError(422, 'INVALID_SELECTION', 'Unknown entrant for this market');
@@ -170,20 +165,76 @@ async function ensureFunds(deps: Deps, userId: string, seasonId: string, stake: 
   if (balance < stake) throw new ApiError(422, 'INSUFFICIENT_FUNDS', 'Not enough points for this stake', { balance });
 }
 
+export const idempotencyCacheKey = (userId: string, key: string, scope: 'bet' | 'cashout'): string =>
+  scope === 'bet' ? `idem:${userId}:${key}` : `idem:${scope}:${userId}:${key}`;
+
 async function idempotent(
   ctx: Ctx,
   deps: Deps,
   userId: string,
   handler: (key: string) => Promise<Reply>,
+  scope: 'bet' | 'cashout' = 'bet',
 ): Promise<Reply> {
   const key = String(ctx.req.headers['idempotency-key'] ?? '');
   if (!UUID.test(key)) throw new ApiError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header (UUID) is required');
-  const cacheKey = `idem:${userId}:${key}`;
+  const cacheKey = idempotencyCacheKey(userId, key, scope);
   const cached = await getJson<{ status: number; body: unknown }>(deps.redis, cacheKey);
   if (cached) return new Reply(cached.status, cached.body, { 'idempotent-replay': 'true' });
   const reply = await handler(key);
   await setJson(deps.redis, cacheKey, { status: reply.status, body: reply.body }, 7200);
   return reply;
+}
+
+async function existingCashoutByKey(pool: Pool, userId: string, betId: string, key: string) {
+  const row = await one(pool, 'SELECT bet_id FROM betting.cashouts WHERE user_id = $1 AND idempotency_key = $2', [
+    userId,
+    key,
+  ]);
+  if (!row) return null;
+  if (row.bet_id !== betId)
+    throw new ApiError(409, 'CONFLICT', 'This Idempotency-Key was already used for another cash-out');
+  return loadBet(pool, userId, betId);
+}
+
+export async function recordCashout(
+  pool: Pool,
+  request: { userId: string; betId: string; key: string; quoteId: string; minAmount: number; quote: StoredQuote },
+): Promise<Reply> {
+  const { userId, betId, key, quoteId, minAmount, quote } = request;
+  const legs = await loadLegs(pool, userId, betId);
+  const cashoutId = newId(shardOf(userId));
+  const acceptAtTick = quote.live && quote.tick !== null ? quote.tick + settings.acceptDelayTicks : undefined;
+  try {
+    await tx(pool, async (client) => {
+      await client.query(
+        `INSERT INTO betting.cashouts (user_id, bet_id, cashout_id, quote_id, quoted_amount, min_amount, status, idempotency_key)
+     VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7)`,
+        [userId, betId, cashoutId, quoteId, quote.amount, minAmount, key],
+      );
+      await enqueue(
+        client,
+        'betting',
+        Topics.betCommands,
+        legs[0]?.race_id ?? betId,
+        payload('cashOutRequested', {
+          betId,
+          userId,
+          cashoutId,
+          quoteId,
+          minAmount: String(minAmount),
+          requestedAtTick: quote.tick ?? undefined,
+          acceptAtTick,
+          acceptAtMs: String(quote.live ? Date.now() + settings.acceptDelayTicks * quote.tickMs : 0),
+        }),
+      );
+    });
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
+    const existing = await existingCashoutByKey(pool, userId, betId, key);
+    if (existing) return accepted(existing);
+    throw error;
+  }
+  return accepted(await loadBet(pool, userId, betId));
 }
 
 async function existingByKey(deps: Deps, userId: string, key: string) {
@@ -318,7 +369,8 @@ export function bettingRoutes(router: Router, deps: Deps): void {
     const price = await readPrice(deps.redis, deps.pool, marketId);
     if (!price) throw new ApiError(409, 'BETTING_CLOSED', 'No price available');
     const win = new Map(price.selections.map((s) => [s.entrantId, s.probability]));
-    const quote = tricastPrice(win, selection.order, settings.oddsMargin);
+    const joint = await jointTricastProbability(deps.pool, marketId, selection.order);
+    const quote = tricastPrice(win, selection.order, settings.oddsMargin, joint);
     return { price: quote.price, probability: quote.probability, priceVersion: price.version };
   });
 
@@ -377,46 +429,28 @@ export function bettingRoutes(router: Router, deps: Deps): void {
     const { userId } = await requireActiveUser(ctx, deps);
     await rateLimit(ctx, deps, 'bet');
     const betId = pathId(ctx, 'betId');
-    return idempotent(ctx, deps, userId, async (key) => {
-      const body = await ctx.body();
-      const quoteId = v.str(body.quoteId, 'quoteId');
-      const minAmount = v.int(body.minAmount, 'minAmount', { min: 0 });
-      await cashableBet(deps, userId, betId);
-      const pending = await one(
-        deps.pool,
-        `SELECT 1 FROM betting.cashouts WHERE user_id = $1 AND bet_id = $2 AND status = 'PENDING'`,
-        [userId, betId],
-      );
-      if (pending) throw new ApiError(409, 'CONFLICT', 'A cash-out is already pending for this bet');
-      const quote = await quoteStillValid(deps.redis, quoteId, betId, userId);
-      if (!quote) throw new ApiError(409, 'QUOTE_EXPIRED', 'Prices moved; request a new cash-out quote');
-      const legs = await loadLegs(deps.pool, userId, betId);
-      const cashoutId = newId(shardOf(userId));
-      const acceptAtTick = quote.live && quote.tick !== null ? quote.tick + settings.acceptDelayTicks : undefined;
-      await tx(deps.pool, async (client) => {
-        await client.query(
-          `INSERT INTO betting.cashouts (user_id, bet_id, cashout_id, quote_id, quoted_amount, min_amount, status, idempotency_key)
-           VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7)`,
-          [userId, betId, cashoutId, quoteId, quote.amount, minAmount, key],
+    return idempotent(
+      ctx,
+      deps,
+      userId,
+      async (key) => {
+        const replay = await existingCashoutByKey(deps.pool, userId, betId, key);
+        if (replay) return accepted(replay);
+        const body = await ctx.body();
+        const quoteId = v.str(body.quoteId, 'quoteId');
+        const minAmount = v.int(body.minAmount, 'minAmount', { min: 0 });
+        await cashableBet(deps, userId, betId);
+        const pending = await one(
+          deps.pool,
+          `SELECT 1 FROM betting.cashouts WHERE user_id = $1 AND bet_id = $2 AND status = 'PENDING'`,
+          [userId, betId],
         );
-        await enqueue(
-          client,
-          'betting',
-          Topics.betCommands,
-          legs[0]?.race_id ?? betId,
-          payload('cashOutRequested', {
-            betId,
-            userId,
-            cashoutId,
-            quoteId,
-            minAmount: String(minAmount),
-            requestedAtTick: quote.tick ?? undefined,
-            acceptAtTick,
-            acceptAtMs: String(quote.live ? Date.now() + settings.acceptDelayTicks * quote.tickMs : 0),
-          }),
-        );
-      });
-      return accepted(await loadBet(deps.pool, userId, betId));
-    });
+        if (pending) throw new ApiError(409, 'CONFLICT', 'A cash-out is already pending for this bet');
+        const quote = await quoteStillValid(deps.redis, quoteId, betId, userId);
+        if (!quote) throw new ApiError(409, 'QUOTE_EXPIRED', 'Prices moved; request a new cash-out quote');
+        return recordCashout(deps.pool, { userId, betId, key, quoteId, minAmount, quote });
+      },
+      'cashout',
+    );
   });
 }
