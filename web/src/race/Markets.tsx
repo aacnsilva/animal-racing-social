@@ -45,15 +45,25 @@ function PriceButton({
       typeof element.animate === 'function'
     ) {
       const up = price > previous.current;
+      element.dataset.move = up ? 'up' : 'down';
       element.animate(
         [
-          { boxShadow: `inset 0 0 0 2px ${up ? '#3ddc97' : '#ff6b6b'}` },
-          { boxShadow: 'inset 0 0 0 2px rgba(0, 0, 0, 0)' },
+          {
+            boxShadow: `inset 0 0 0 2px ${up ? '#2ee59d' : '#ff6a3d'}, 0 0 18px ${up ? 'rgba(46, 229, 157, 0.45)' : 'rgba(255, 106, 61, 0.45)'}`,
+            backgroundColor: up ? 'rgba(46, 229, 157, 0.28)' : 'rgba(255, 106, 61, 0.28)',
+          },
+          { boxShadow: 'inset 0 0 0 2px rgba(0, 0, 0, 0), 0 0 0 rgba(0, 0, 0, 0)' },
         ],
-        { duration: 900, easing: 'ease-out' },
+        { duration: 1100, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
       );
+      const timer = window.setTimeout(() => {
+        delete element.dataset.move;
+      }, 2600);
+      previous.current = price;
+      return () => window.clearTimeout(timer);
     }
     previous.current = price;
+    return undefined;
   }, [price]);
   return (
     <button
@@ -89,6 +99,7 @@ function MarketCardInner({
   const prices = new Map(market.selections.map((s) => [s.entrantId, s]));
   const winning = new Set(market.result?.winning ?? []);
   const sorted = entrants.toSorted((a, b) => a.lane - b.lane);
+  const showChance = market.status === 'OPEN' || market.status === 'SUSPENDED';
   return (
     <div
       className={`market${market.type === 'TRICAST' ? ' wide' : ''}`}
@@ -100,6 +111,7 @@ function MarketCardInner({
     >
       <div className="market-head">
         <h3>{marketLabelOf(market)}</h3>
+        {market.status === 'OPEN' && canBet && <span className="market-live" aria-hidden />}
         <MarketStatusChip status={market.status} />
       </div>
       {market.type !== 'TRICAST' && market.status !== 'RESULTED' && (
@@ -119,13 +131,25 @@ function MarketCardInner({
               'entrantId' in selected.selection &&
               selected.selection.entrantId === entrant.entrantId;
             const nonRunner = entrant.result?.resultStatus === 'NON_RUNNER';
+            const chance =
+              showChance && selection && Number.isFinite(selection.probability) ? selection.probability : null;
             return (
-              <div key={entrant.entrantId} className={`sel-row${won ? ' won' : ''}`}>
+              <div key={entrant.entrantId} className={`sel-row${won ? ' won' : ''}${isSelected ? ' picked' : ''}`}>
+                {chance !== null && (
+                  <span
+                    className="sel-prob"
+                    aria-hidden
+                    style={{ width: `${Math.max(2, Math.min(100, chance * 100)).toFixed(1)}%` }}
+                  />
+                )}
                 <Lane lane={entrant.lane} small />
                 <span className="name" title={entrant.animal.name}>
                   {won ? '✓ ' : ''}
                   {entrant.animal.name}
                   {nonRunner ? ' (NR)' : ''}
+                </span>
+                <span className="sel-pct" title="Implied chance">
+                  {chance !== null ? `${Math.round(chance * 100)}%` : ''}
                 </span>
                 <PriceButton
                   entrantId={entrant.entrantId}
@@ -348,13 +372,8 @@ export function MarketsPanel({
           }
           return (
             <div key={group.title}>
-              <div className="section-title">
-                <h3
-                  className="muted"
-                  style={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontSize: '0.75rem' }}
-                >
-                  {group.title}
-                </h3>
+              <div className="section-title market-group-title">
+                <h3>{group.title}</h3>
               </div>
               <div className="markets-grid">
                 {list.map((market) => (

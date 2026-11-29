@@ -1,7 +1,15 @@
 import { useEffect } from 'react';
 import { Empty, ErrorNotice, Loading, PagedList, PageHead, RaceStatus, StatTile, Tabs } from '../components/ui';
 import { api, qs } from '../lib/api';
-import { CLASS_LABEL, fmtCountdown, fmtDateTime, fmtTime, SPECIES_ICON, titleCase } from '../lib/format';
+import {
+  CLASS_LABEL,
+  fmtCountdown,
+  fmtDateTime,
+  fmtTime,
+  SPECIES_HABITAT,
+  SPECIES_ICON,
+  titleCase,
+} from '../lib/format';
 import { useAsync, useNow, usePaged } from '../lib/hooks';
 import { Link, setQuery, useLocation } from '../lib/router';
 import type { Page, Race } from '../lib/types';
@@ -66,6 +74,8 @@ export function RaceRow({ race, now }: { race: Race; now: number }) {
       className={`race-row${race.status === 'LIVE' ? ' live' : ''}`}
       data-testid="race-card-item"
       data-race-id={race.id}
+      data-surface={race.surface}
+      data-habitat={SPECIES_HABITAT[race.species]}
     >
       <span className="time">{fmtTime(race.startAt)}</span>
       <span>
@@ -93,44 +103,85 @@ export function RaceRow({ race, now }: { race: Race; now: number }) {
   );
 }
 
+const HERO_WINDOW_MS = 15 * 60_000;
+
 function NextRaceHero({ races, now }: { races: Race[]; now: number }) {
   const live = races.filter((r) => r.status === 'LIVE');
   const next = races.find((r) => (r.status === 'OPEN' || r.status === 'SCHEDULED') && Date.parse(r.startAt) > now);
   const featured = live[0] ?? next;
   if (!featured) return null;
+  const isLive = featured.status === 'LIVE';
   const startsIn = Date.parse(featured.startAt) - now;
+  const lap = Math.min(featured.currentLap ?? 1, featured.laps);
+  const progress = isLive
+    ? Math.max(0.04, Math.min(1, lap / featured.laps))
+    : Math.max(0, Math.min(1, 1 - startsIn / HERO_WINDOW_MS));
+  const upNext = races
+    .filter((r) => r.id !== featured.id && r.status !== 'LIVE' && Date.parse(r.startAt) > now)
+    .slice(0, 3);
   return (
     <div className="hero">
-      <Link to={`/races/${featured.id}`} className="hero-card">
-        <div className="eyebrow">{featured.status === 'LIVE' ? 'Live now' : 'Next off'}</div>
-        <h1>
-          {SPECIES_ICON[featured.species]} {featured.venueName}
-        </h1>
-        <div className="row wrap">
+      <Link
+        to={`/races/${featured.id}`}
+        className={`hero-card${isLive ? ' live' : ''}`}
+        data-surface={featured.surface}
+        data-habitat={SPECIES_HABITAT[featured.species]}
+      >
+        <span className="hero-watermark" aria-hidden>
+          {SPECIES_ICON[featured.species]}
+        </span>
+        <div className="hero-top">
+          <span className={`hero-flag${isLive ? ' live' : ''}`}>{isLive ? 'Live now' : 'Next off'}</span>
+          <span className="hero-off">Off {fmtTime(featured.startAt)}</span>
+        </div>
+        <h1 className="hero-venue">{featured.venueName}</h1>
+        <div className="row wrap hero-chips">
           <RaceStatus status={featured.status} testId={false} />
+          <span className="chip">
+            {SPECIES_ICON[featured.species]} {titleCase(featured.species)}s
+          </span>
           <span className="chip">{CLASS_LABEL[featured.class]}</span>
           <span className="chip">{featured.laps} laps</span>
-          <span className="chip">{featured.entrantCount} runners</span>
+          <span className="chip surface-chip">{titleCase(featured.surface)}</span>
         </div>
-        <div className="big">
-          {featured.status === 'LIVE'
-            ? `Lap ${Math.min(featured.currentLap ?? 1, featured.laps)}/${featured.laps}`
-            : fmtCountdown(startsIn)}
+        <div className="hero-clock">
+          <span className="hero-clock-label">{isLive ? 'Racing' : 'Off in'}</span>
+          <span className="big">{isLive ? `Lap ${lap}/${featured.laps}` : fmtCountdown(startsIn)}</span>
         </div>
-        <span className="small muted">
-          {featured.status === 'LIVE'
-            ? 'Jump in: the 3D view and in-running markets are live.'
-            : `Off at ${fmtTime(featured.startAt)} · tap to see the runners and prices`}
+        <span className="hero-progress" aria-hidden>
+          <i style={{ width: `${(progress * 100).toFixed(1)}%` }} />
         </span>
+        <div className="hero-foot">
+          <span className="small muted">
+            {isLive
+              ? 'The 3D view and in-running markets are live.'
+              : `${featured.entrantCount} runners · prices are live`}
+          </span>
+          <span className="hero-cta">{isLive ? 'Watch live' : 'Runners & prices'} →</span>
+        </div>
       </Link>
       <div className="hero-side">
-        <StatTile label="Live now" value={live.length} />
-        <StatTile label="Upcoming today" value={races.filter((r) => r.status !== 'LIVE').length} />
-        <StatTile label="Points only">
-          <div className="small muted" style={{ marginTop: 4 }}>
-            Fictional points, seasons and leaderboards. No real money, ever.
+        <div className="hero-stats">
+          <StatTile label="Live now" value={live.length} />
+          <StatTile label="On the card" value={races.filter((r) => r.status !== 'LIVE').length} />
+        </div>
+        {upNext.length > 0 && (
+          <div className="up-next">
+            <div className="up-next-title">Up next</div>
+            {upNext.map((race) => (
+              <Link key={race.id} to={`/races/${race.id}`} className="up-next-row" data-surface={race.surface}>
+                <span className="up-next-time">{fmtTime(race.startAt)}</span>
+                <span className="up-next-venue">
+                  {SPECIES_ICON[race.species]} {race.venueName}
+                </span>
+                <span className="up-next-in">{fmtCountdown(Date.parse(race.startAt) - now)}</span>
+              </Link>
+            ))}
           </div>
-        </StatTile>
+        )}
+        <div className="points-note">
+          <b>Points only.</b> Fictional points, seasons and leaderboards. No real money, ever.
+        </div>
       </div>
     </div>
   );
@@ -222,7 +273,7 @@ export function RaceCardPage({ view }: { view: 'upcoming' | 'results' }) {
             <b>Animal Grand Prix</b>
             <span>Take the reins yourself: race solo or against friends.</span>
           </span>
-          <span className="go">Play ›</span>
+          <span className="go">Play now ›</span>
         </Link>
       )}
       {view === 'upcoming' ? (

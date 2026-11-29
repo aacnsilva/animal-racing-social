@@ -57,7 +57,11 @@ export function RaceHeader({
   const preRace = race.status === 'SCHEDULED' || race.status === 'OPEN' || race.status === 'LOCKED';
   const finished = race.status === 'FINISHED' || race.status === 'SETTLED';
   return (
-    <section className="race-head" data-testid="race-header">
+    <section
+      className={`race-head${race.status === 'LIVE' ? ' live' : ''}`}
+      data-testid="race-header"
+      data-surface={race.surface}
+    >
       <div className="title">
         <div className="eyebrow">
           {CLASS_LABEL[race.class]} · {SPECIES_ICON[race.species]} {titleCase(race.species)} race ·{' '}

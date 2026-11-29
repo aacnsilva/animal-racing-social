@@ -75,6 +75,7 @@ export function WalletPage() {
       <div className="tiles">
         <StatTile
           label="Balance"
+          className="feature"
           value={
             <>
               <span data-testid="wallet-balance">{wallet ? String(Math.round(wallet.balance)) : ''}</span>
@@ -125,7 +126,12 @@ export function WalletPage() {
                 </thead>
                 <tbody>
                   {entries.map((entry) => (
-                    <tr key={entry.entryId} data-testid="ledger-row" data-type={entry.type}>
+                    <tr
+                      key={entry.entryId}
+                      data-testid="ledger-row"
+                      data-type={entry.type}
+                      className={`ledger-${ledgerTone(entry.amount)}`}
+                    >
                       <td className="small">{fmtDateTime(entry.createdAt)}</td>
                       <td>
                         <span className={`chip ${ledgerTone(entry.amount)}`}>
