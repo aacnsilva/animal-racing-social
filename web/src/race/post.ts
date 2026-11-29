@@ -3,7 +3,18 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { FullScreenQuad, Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { isSoftwareRenderer, TierGovernor } from './viewport';
+import {
+  effectivePixelRatio,
+  isSoftwareRenderer,
+  msaaSamples,
+  readStoredTier,
+  SOFTWARE_TIER,
+  TierGovernor,
+  TIERS,
+  tierStore,
+  writeStoredTier,
+  type Tier,
+} from './viewport';
 
 class FinishPass extends Pass {
   private quad: FullScreenQuad;
@@ -69,21 +80,17 @@ class FinishPass extends Pass {
   }
 }
 
-type Tier = { pixelRatio: number; bloom: boolean; shadow: number; detail: number; direct?: boolean };
+const MAX_PASS_DELTA = 0.1;
 
-const TIERS: Tier[] = [
-  { pixelRatio: 2, bloom: true, shadow: 2048, detail: 1 },
-  { pixelRatio: 1.5, bloom: true, shadow: 2048, detail: 0.6 },
-  { pixelRatio: 1.25, bloom: false, shadow: 1024, detail: 0.3 },
-  { pixelRatio: 1, bloom: false, shadow: 1024, detail: 0 },
-  { pixelRatio: 0.5, bloom: false, shadow: 0, detail: -1, direct: true },
-];
-
-export function softwareRendered(renderer: THREE.WebGLRenderer): boolean {
+function rendererName(renderer: THREE.WebGLRenderer): string {
   const gl = renderer.getContext();
   const info = gl.getExtension('WEBGL_debug_renderer_info');
   const name: unknown = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-  return isSoftwareRenderer(name);
+  return typeof name === 'string' ? name : '';
+}
+
+export function softwareRendered(renderer: THREE.WebGLRenderer): boolean {
+  return isSoftwareRenderer(rendererName(renderer));
 }
 
 export class Pipeline {
@@ -92,6 +99,10 @@ export class Pipeline {
   private bloom: UnrealBloomPass;
   private renderer: THREE.WebGLRenderer;
   private governor: TierGovernor;
+  private software: boolean;
+  private gpu: string;
+  private saved: number;
+  private fresh: boolean;
   private width = 1;
   private height = 1;
   onTier: ((tier: Tier) => void) | null = null;
@@ -103,12 +114,18 @@ export class Pipeline {
     this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
+    this.software = software;
+    this.fresh = !software;
+    this.gpu = software ? '' : rendererName(renderer);
+    const lowest = TIERS.length - 1;
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
     const cores = navigator.hardwareConcurrency || 4;
-    const level = software ? TIERS.length - 1 : coarse ? (cores >= 8 ? 1 : 2) : cores <= 4 ? 1 : 0;
-    this.governor = new TierGovernor(level, TIERS.length - 1);
-    const samples = software ? 0 : Math.min(4, renderer.capabilities.maxSamples);
-    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples });
+    const base = coarse ? (cores >= 8 ? 1 : 2) : cores <= 4 ? 1 : 0;
+    const remembered = readStoredTier(tierStore(), this.gpu, lowest, Date.now());
+    this.governor = new TierGovernor(software ? lowest : Math.max(base, remembered ?? base), lowest);
+    this.saved = this.governor.level;
+    renderer.toneMapping = software ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 0 });
     this.composer = new EffectComposer(renderer, target);
     this.composer.addPass(new RenderPass(scene, camera));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.16, 0.5, 1.35);
@@ -117,34 +134,79 @@ export class Pipeline {
   }
 
   get tier(): Tier {
-    return TIERS[this.governor.level];
+    return this.software ? SOFTWARE_TIER : TIERS[this.governor.level];
   }
 
   setSize(width: number, height: number): void {
     this.width = width;
     this.height = height;
-    const ratio = Math.min(window.devicePixelRatio || 1, this.tier.pixelRatio);
+    const tier = this.tier;
+    const device = window.devicePixelRatio || 1;
+    const ratio = effectivePixelRatio(tier.pixelRatio, device, width, height, tier.budget);
     this.renderer.setPixelRatio(ratio);
-    this.renderer.toneMapping = this.tier.direct ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
     this.renderer.setSize(width, height, false);
-    if (this.tier.direct) {
+    if (tier.direct) {
       this.composer.setPixelRatio(1);
       this.composer.setSize(1, 1);
-    } else {
-      this.composer.setPixelRatio(ratio);
-      this.composer.setSize(width, height);
+      return;
     }
-    this.bloom.enabled = this.tier.bloom;
+    const samples = msaaSamples(device, tier.samples, this.renderer.capabilities.maxSamples);
+    for (const target of [this.composer.renderTarget1, this.composer.renderTarget2]) {
+      if (target.samples === samples) continue;
+      target.samples = samples;
+      target.dispose();
+    }
+    this.composer.setPixelRatio(ratio);
+    this.composer.setSize(width, height);
+    this.bloom.enabled = tier.bloom;
   }
 
-  render(dt: number): void {
-    if (this.tier.direct) {
+  compile(): Promise<void> {
+    if (this.software) return Promise.resolve();
+    this.renderer.setRenderTarget(this.composer.readBuffer);
+    const done = this.renderer.compileAsync(this.scene, this.camera).then(
+      () => undefined,
+      () => undefined,
+    );
+    this.renderer.setRenderTarget(null);
+    return done;
+  }
+
+  render(delta: number, steady = true): void {
+    if (this.fresh) {
+      this.fresh = false;
+      this.governor.hold();
+      this.warm();
+      return;
+    }
+    if (!steady) this.governor.hold();
+    else if (this.governor.sample(delta)) {
+      this.setSize(this.width, this.height);
+      this.onTier?.(this.tier);
+    }
+    if (this.governor.stable && this.governor.level !== this.saved) {
+      this.saved = this.governor.level;
+      writeStoredTier(tierStore(), this.gpu, this.saved, Date.now());
+    }
+    this.draw(Math.min(delta, MAX_PASS_DELTA));
+  }
+
+  private draw(delta: number): void {
+    if (this.software) {
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.scene, this.camera);
-    } else this.composer.render(dt);
-    if (!this.governor.sample(dt)) return;
-    this.setSize(this.width, this.height);
-    this.onTier?.(this.tier);
+    } else this.composer.render(delta);
+  }
+
+  private warm(): void {
+    const culled: THREE.Object3D[] = [];
+    this.scene.traverse((object) => {
+      if (!object.frustumCulled) return;
+      object.frustumCulled = false;
+      culled.push(object);
+    });
+    this.draw(0);
+    for (const object of culled) object.frustumCulled = true;
   }
 
   dispose(): void {

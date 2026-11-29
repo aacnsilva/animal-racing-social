@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { laneColor, laneText, surfaceColors, TrackPath } from '../lib/track';
+import { laneColor, laneText, surfaceColors, TrackPath, type TrackFrame } from '../lib/track';
 import type { Segment, Species } from '../lib/types';
+import { restAfterFrame, WARM_LIMIT_MS } from '../play/frameloop';
 import { buildAnimal, type AnimalRig } from './animals';
 import { bakeAtmosphere, sunSprite, type Atmosphere } from './atmosphere';
 import { rng } from './geometry';
@@ -33,6 +34,10 @@ type Runner = {
   tag: HTMLSpanElement;
   tagText: string;
   world: THREE.Vector3;
+  shown: boolean;
+  depth: number;
+  screenX: number;
+  screenY: number;
   lean: number;
   pitch: number;
   emit: number;
@@ -40,7 +45,10 @@ type Runner = {
 };
 
 const TAGS: Partial<Record<string, string>> = { SPRINTING: 'SPRINT', TIRED: 'TIRED', STUMBLED: 'STUMBLE', DNF: 'DNF' };
-const AHEAD = { x: 0, y: 0, z: 0, tx: 1, tz: 0, nx: 0, nz: 1 };
+const trackFrame = (): TrackFrame => ({ x: 0, y: 0, z: 0, tx: 1, tz: 0, nx: 0, nz: 1 });
+const HERE = trackFrame();
+const AHEAD = trackFrame();
+const FOCUS = trackFrame();
 
 function checkers(
   ctx: CanvasRenderingContext2D,
@@ -98,6 +106,12 @@ export class RaceScene {
   private focusId: string | null = null;
   private raf = 0;
   private pending: THREE.Object3D[] = [];
+  private software: boolean;
+  private compiling = false;
+  private began = 0;
+  private veiled = false;
+  private width = 0;
+  private height = 0;
   private batch = 1;
   private previous = 0;
   private rested = 0;
@@ -107,6 +121,10 @@ export class RaceScene {
   private resizeObserver: ResizeObserver;
   private camPos = new THREE.Vector3();
   private camTarget = new THREE.Vector3();
+  private focus = new THREE.Vector3();
+  private wantPos = new THREE.Vector3();
+  private wantTarget = new THREE.Vector3();
+  private projected = new THREE.Vector3();
   private snapCamera = true;
   private sun: THREE.DirectionalLight;
   private sunOffset = new THREE.Vector3(60, 110, 40);
@@ -158,6 +176,7 @@ export class RaceScene {
       }
     }
     const software = softwareRendered(this.renderer);
+    this.software = software;
     this.atmosphere = bakeAtmosphere(this.renderer, options.surface, options.venueId.length, facing, software);
     const look = this.atmosphere.look;
     this.renderer.toneMappingExposure = look.exposure;
@@ -179,17 +198,28 @@ export class RaceScene {
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     this.resize();
-    this.scene.traverse((object) => {
-      if (
-        object.visible &&
-        (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Sprite)
-      ) {
-        object.visible = false;
-        this.pending.push(object);
-      }
-    });
-    this.pending.reverse();
+    if (software) {
+      this.scene.traverse((object) => {
+        if (
+          object.visible &&
+          (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Sprite)
+        ) {
+          object.visible = false;
+          this.pending.push(object);
+        }
+      });
+      this.pending.reverse();
+    } else {
+      this.compiling = true;
+      this.veiled = true;
+      this.labelLayer.style.visibility = 'hidden';
+      void this.pipeline.compile().then(() => {
+        this.compiling = false;
+        return undefined;
+      });
+    }
     this.lastTime = performance.now();
+    this.began = this.lastTime;
     this.previous = this.lastTime;
     this.raf = requestAnimationFrame(this.loop);
   }
@@ -225,6 +255,9 @@ export class RaceScene {
   resize(): void {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
+    if (width === this.width && height === this.height) return;
+    this.width = width;
+    this.height = height;
     this.pipeline.setSize(width, height);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
@@ -417,6 +450,10 @@ export class RaceScene {
         tag,
         tagText: '',
         world: new THREE.Vector3(),
+        shown: true,
+        depth: -1,
+        screenX: NaN,
+        screenY: NaN,
         lean: 0,
         pitch: 0,
         emit: 0,
@@ -428,7 +465,7 @@ export class RaceScene {
   private updateRunner(runner: Runner, entrant: FrameEntrant, dt: number): void {
     const s = entrant.dist + coast(entrant.finishedForMs, entrant.finishSpeed);
     const lateral = this.track.laneOffset(entrant.lane);
-    const f = this.track.frame(s);
+    const f = this.track.frame(s, HERE);
     const x = f.x + f.nx * lateral;
     const z = f.z + f.nz * lateral;
     const span = 1.6;
@@ -487,40 +524,58 @@ export class RaceScene {
     }
   }
 
-  private focusPoint(frame: Frame | null, out: THREE.Vector3): { tx: number; tz: number; nx: number; nz: number } {
-    const active = frame?.entrants.filter((e) => e.state !== 'DNF') ?? [];
-    const moving = active.some((e) => e.speed > 0.5 || e.dist > 1);
-    if (!frame || !active.length || !moving) {
-      const midLane = (this.track.lanes + 1) / 2;
-      const f = this.track.frame(4);
-      out.set(f.x + f.nx * this.track.laneOffset(midLane), f.y, f.z + f.nz * this.track.laneOffset(midLane));
+  private focusPoint(frame: Frame | null, out: THREE.Vector3): TrackFrame {
+    let focused: FrameEntrant | null = null;
+    let leader: FrameEntrant | null = null;
+    let first: FrameEntrant | null = null;
+    let moving = false;
+    if (frame) {
+      for (const entrant of frame.entrants) {
+        if (entrant.id === this.focusId) focused = entrant;
+        if (entrant.state === 'DNF') continue;
+        if (entrant.speed > 0.5 || entrant.dist > 1) moving = true;
+        if (!first || entrant.pos < first.pos) first = entrant;
+        if (entrant.state !== 'FINISHED' && (!leader || entrant.pos < leader.pos)) leader = entrant;
+      }
+    }
+    if (!first || !moving) {
+      const lateral = this.track.laneOffset((this.track.lanes + 1) / 2);
+      const f = this.track.frame(4, FOCUS);
+      out.set(f.x + f.nx * lateral, f.y, f.z + f.nz * lateral);
       return f;
     }
-    const focused = this.focusId ? frame.entrants.find((e) => e.id === this.focusId) : undefined;
-    const sorted = active.toSorted((a, b) => a.pos - b.pos);
-    const leader = focused ?? sorted.find((e) => e.state !== 'FINISHED') ?? sorted[0];
-    const runner = this.runners.get(leader.id);
-    const s = leader.dist + coast(leader.finishedForMs, leader.finishSpeed);
-    const f = this.track.frame(s);
+    const target = focused ?? leader ?? first;
+    const runner = this.runners.get(target.id);
+    const f = this.track.frame(target.dist + coast(target.finishedForMs, target.finishSpeed), FOCUS);
     if (runner) out.copy(runner.world);
     else out.set(f.x, f.y, f.z);
     return f;
   }
 
+  private around(out: THREE.Vector3, f: TrackFrame, along: number, across: number, up: number): THREE.Vector3 {
+    return out.set(f.tx * along + f.nx * across, up, f.tz * along + f.nz * across).add(this.focus);
+  }
+
   private updateCamera(frame: Frame | null, dt: number): void {
+    const f = this.focusPoint(frame, this.focus);
     if (this.mode === 'overview') {
+      this.aimSun(this.focus);
       this.controls.update();
       return;
     }
-    const focus = new THREE.Vector3();
-    const f = this.focusPoint(frame, focus);
     const tall = this.species === 'GIRAFFE' ? 1.6 : this.species === 'OCTOPUS' ? 1.15 : 1;
-    const around = (along: number, across: number, up: number) =>
-      new THREE.Vector3(f.tx * along + f.nx * across, up, f.tz * along + f.nz * across).add(focus);
     const follow = this.mode === 'follow';
-    const desiredPos = follow ? around(-13.5 * tall, 6, 5.8 * tall) : around(4, -26, 7 * tall);
-    const desiredTarget = follow ? around(9, 0, 1.5 * tall) : around(2, 2, 1.4 * tall);
-    this.camera.fov = follow ? 55 : 38;
+    const desiredPos = follow
+      ? this.around(this.wantPos, f, -13.5 * tall, 6, 5.8 * tall)
+      : this.around(this.wantPos, f, 4, -26, 7 * tall);
+    const desiredTarget = follow
+      ? this.around(this.wantTarget, f, 9, 0, 1.5 * tall)
+      : this.around(this.wantTarget, f, 2, 2, 1.4 * tall);
+    const fov = follow ? 55 : 38;
+    if (this.camera.fov !== fov) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
     if (this.snapCamera) {
       this.camPos.copy(desiredPos);
       this.camTarget.copy(desiredTarget);
@@ -531,8 +586,7 @@ export class RaceScene {
     }
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camTarget);
-    this.camera.updateProjectionMatrix();
-    this.aimSun(focus);
+    this.aimSun(this.focus);
   }
 
   private aimSun(focus: THREE.Vector3): void {
@@ -544,34 +598,46 @@ export class RaceScene {
   }
 
   private updateLabels(): void {
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
-    const v = new THREE.Vector3();
+    const v = this.projected;
     for (const runner of this.runners.values()) {
       v.copy(runner.world);
       v.y += runner.rig.height + 0.3;
       v.project(this.camera);
-      if (v.z > 1 || v.x < -1.2 || v.x > 1.2 || v.y < -1.2 || v.y > 1.2) {
-        runner.label.style.display = 'none';
-        continue;
+      const shown = !(v.z > 1 || v.x < -1.2 || v.x > 1.2 || v.y < -1.2 || v.y > 1.2);
+      if (shown !== runner.shown) {
+        runner.shown = shown;
+        runner.label.style.display = shown ? '' : 'none';
       }
-      runner.label.style.display = '';
-      const x = ((v.x + 1) / 2) * width;
-      const y = ((1 - v.y) / 2) * height;
-      runner.label.style.transform = `translate(-50%, -100%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-      runner.label.style.zIndex = String(Math.round((1 - v.z) * 10000));
+      if (!shown) continue;
+      const x = Math.round(((v.x + 1) / 2) * this.width * 10);
+      const y = Math.round(((1 - v.y) / 2) * this.height * 10);
+      if (x !== runner.screenX || y !== runner.screenY) {
+        runner.screenX = x;
+        runner.screenY = y;
+        runner.label.style.transform = `translate(-50%, -100%) translate(${x / 10}px, ${y / 10}px)`;
+      }
+      const depth = Math.round((1 - v.z) * 10000);
+      if (depth !== runner.depth) {
+        runner.depth = depth;
+        runner.label.style.zIndex = String(depth);
+      }
     }
   }
 
   private loop = (now: number): void => {
-    const began = performance.now();
-    if (this.pending.length) {
-      for (let i = 0; i < this.batch && this.pending.length; i += 1) {
-        const next = this.pending.pop();
-        if (next) next.visible = true;
-      }
+    if (this.compiling && now - this.began < WARM_LIMIT_MS) {
+      this.lastTime = now;
+      this.previous = now;
+      this.raf = requestAnimationFrame(this.loop);
+      return;
     }
-    const dt = Math.min(0.1, Math.max(0, (now - this.lastTime) / 1000));
+    const began = performance.now();
+    for (let i = 0; i < this.batch && this.pending.length; i += 1) {
+      const next = this.pending.pop();
+      if (next) next.visible = true;
+    }
+    const rawDt = Math.max(0, (now - this.lastTime) / 1000);
+    const dt = Math.min(0.1, rawDt);
     this.lastTime = now;
     this.elapsed += dt;
     this.animateWater?.(this.elapsed);
@@ -582,30 +648,28 @@ export class RaceScene {
         if (runner) this.updateRunner(runner, entrant, dt);
       }
     }
-    if (this.mode === 'overview') {
-      const focus = new THREE.Vector3();
-      this.focusPoint(frame, focus);
-      this.aimSun(focus);
-    }
     this.updateCamera(frame, dt);
     this.land?.update(this.elapsed);
     this.sunDisc?.position.copy(this.camera.position).addScaledVector(this.atmosphere.sunDirection, 1500);
     this.particles.setViewport(this.renderer.domElement.height, this.camera.fov);
     this.particles.update(this.elapsed);
-    this.pipeline.render(dt);
+    this.pipeline.render(rawDt);
     this.updateLabels();
+    if (this.veiled) {
+      this.veiled = false;
+      this.labelLayer.style.visibility = '';
+    }
     this.onFrame?.(frame);
     const wall = began - this.previous - this.rested;
     this.previous = began;
     const cost = Math.max(performance.now() - began, Math.min(2000, wall) - 17);
     this.batch = cost < 16 ? Math.min(64, this.batch * 2) : Math.max(1, this.batch >> 1);
-    if (cost > 34) {
-      this.rested = Math.min(500, cost * 1.5);
+    this.rested = restAfterFrame(cost, this.software);
+    if (this.rested > 0) {
       this.timer = window.setTimeout(() => {
         this.raf = requestAnimationFrame(this.loop);
       }, this.rested);
     } else {
-      this.rested = 0;
       this.raf = requestAnimationFrame(this.loop);
     }
   };
