@@ -172,10 +172,18 @@ function RaceViewerInner({
     if (!container || sceneKey === null) return undefined;
     let disposed = false;
     let created: RaceScene | null = null;
+    let raf1 = 0;
+    let raf2 = 0;
+    const yieldFrame = () =>
+      new Promise<void>((resolve) => {
+        raf1 = requestAnimationFrame(() => {
+          raf2 = requestAnimationFrame(() => resolve());
+        });
+      });
     const build = async () => {
       let SceneClass: typeof RaceScene;
       try {
-        ({ RaceScene: SceneClass } = await preloadRaceScene());
+        [{ RaceScene: SceneClass }] = await Promise.all([preloadRaceScene(), yieldFrame()]);
       } catch {
         setWebglError('The 3D viewer failed to load');
         return;
@@ -193,6 +201,8 @@ function RaceViewerInner({
     void build();
     return () => {
       disposed = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
       created?.dispose();
       setScene(null);
     };
