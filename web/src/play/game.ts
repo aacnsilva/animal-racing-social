@@ -176,7 +176,14 @@ export class Game {
   private bumpCooldown = 0;
   private hudFrame = 0;
   private hud: Record<string, HTMLElement | null> = {};
+  private shown: Record<string, string> = {};
   private rows: HTMLElement[] = [];
+  private rowKeys: string[] = [];
+  private pop: Animation | null = null;
+  private messageShown = false;
+  private streaksOn = false;
+  private streakLevel = 0;
+  private streakIdle = 0;
   private minimap: {
     canvas: HTMLCanvasElement;
     path: HTMLCanvasElement;
@@ -257,6 +264,7 @@ export class Game {
       'loading',
     ])
       this.hud[name] = root.querySelector<HTMLElement>(`[data-hud="${name}"]`);
+    if (this.hud.streaks) this.hud.streaks.hidden = true;
     this.buildBoard();
     this.buildMinimap();
     if (this.hud.total) this.hud.total.textContent = `/${this.racers.length}`;
@@ -278,16 +286,10 @@ export class Game {
       this.pending.reverse();
     } else {
       this.compiling = true;
-      const linear = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
-      this.renderer.setRenderTarget(linear);
-      void this.renderer
-        .compileAsync(this.scene, this.camera)
-        .catch(() => undefined)
-        .finally(() => {
-          this.compiling = false;
-          linear.dispose();
-        });
-      this.renderer.setRenderTarget(null);
+      void this.pipeline.compile().then(() => {
+        this.compiling = false;
+        return undefined;
+      });
     }
     this.last = performance.now();
     this.began = this.last;
@@ -501,10 +503,59 @@ export class Game {
     if (!element) return;
     element.textContent = text;
     element.dataset.tone = tone;
-    element.classList.remove('show');
-    void element.offsetWidth;
-    element.classList.add('show');
+    if (!this.messageShown) {
+      this.messageShown = true;
+      element.classList.add('show');
+    }
+    this.pop?.cancel();
+    this.pop = element.animate(
+      [
+        { opacity: 0, transform: 'scale(1.9)' },
+        { opacity: 1, transform: 'scale(1)' },
+      ],
+      { duration: 350, easing: 'cubic-bezier(0.2, 1.6, 0.4, 1)' },
+    );
     this.messageUntil = this.elapsed + seconds;
+  }
+
+  private write(name: string, value: string): void {
+    if (this.shown[name] === value) return;
+    this.shown[name] = value;
+    const element = this.hud[name];
+    if (element) element.textContent = value;
+  }
+
+  private toggle(name: string, hidden: boolean): void {
+    const value = hidden ? '1' : '';
+    if (this.shown[name] === value) return;
+    this.shown[name] = value;
+    const element = this.hud[name];
+    if (element) element.hidden = hidden;
+  }
+
+  private updateStreaks(dt: number): void {
+    const streaks = this.hud.streaks;
+    if (!streaks) return;
+    const body = this.body;
+    const fast = body.boosting || body.padTime > 0 ? 1 : body.draft * 0.5;
+    const level = Math.round(Math.min(1, fast * Math.min(1, body.speed / 20)) * 20) / 20;
+    if (level > 0) {
+      this.streakIdle = 0;
+      if (!this.streaksOn) {
+        this.streaksOn = true;
+        streaks.hidden = false;
+        return;
+      }
+    } else if (this.streaksOn) {
+      this.streakIdle += dt;
+      if (this.streakIdle > 0.35) {
+        this.streaksOn = false;
+        streaks.hidden = true;
+      }
+    }
+    if (level === this.streakLevel) return;
+    this.streakLevel = level;
+    streaks.style.opacity = String(level);
   }
 
   private autopilot(controls: Controls): void {
@@ -817,7 +868,7 @@ export class Game {
     this.camera.lookAt(this.camLook);
   }
 
-  private updateHud(clock: number): void {
+  private updateHud(clock: number, dt: number): void {
     const body = this.body;
     const hud = this.hud;
     let count = '';
@@ -836,37 +887,49 @@ export class Game {
         this.sound.beep(false);
       }
     }
-    if (hud.message && this.elapsed > this.messageUntil) hud.message.classList.remove('show');
-    if (hud.streaks) {
-      const fast = body.boosting || body.padTime > 0 ? 1 : body.draft * 0.5;
-      hud.streaks.style.opacity = String(Math.min(1, fast * Math.min(1, body.speed / 20)));
+    if (hud.message && this.messageShown && this.elapsed > this.messageUntil) {
+      this.messageShown = false;
+      hud.message.classList.remove('show');
     }
+    this.updateStreaks(dt);
     this.hudFrame += 1;
     if (this.hudFrame % 3 === 0) this.drawMinimap();
     if (this.hudFrame % 6 !== 0) return;
     const rows = this.standings();
     const mine = rows.find((row) => row.me);
     this.me.place = mine?.place ?? 1;
-    if (hud.pos) hud.pos.textContent = ordinal(this.me.place);
-    if (hud.lap) hud.lap.textContent = `${this.lap}/${this.setup.laps}`;
-    if (hud.time) hud.time.textContent = fmtRaceTime(this.finishedAt ?? Math.max(0, clock)).slice(0, -1);
-    if (hud.speed) hud.speed.textContent = String(Math.round(body.speed * 3.6));
+    this.write('pos', ordinal(this.me.place));
+    this.write('lap', `${this.lap}/${this.setup.laps}`);
+    this.write('time', fmtRaceTime(this.finishedAt ?? Math.max(0, clock)).slice(0, -1));
+    this.write('speed', String(Math.round(body.speed * 3.6)));
     if (hud.stamina) {
-      hud.stamina.style.transform = `scaleX(${body.stamina.toFixed(3)})`;
-      hud.stamina.dataset.state = body.boosting ? 'burn' : body.stamina < 0.12 ? 'empty' : '';
+      const fill = body.stamina.toFixed(3);
+      if (this.shown.stamina !== fill) {
+        this.shown.stamina = fill;
+        hud.stamina.style.transform = `scaleX(${fill})`;
+      }
+      const state = body.boosting ? 'burn' : body.stamina < 0.12 ? 'empty' : '';
+      if (this.shown.staminaState !== state) {
+        this.shown.staminaState = state;
+        hud.stamina.dataset.state = state;
+      }
     }
-    if (hud.wrong) hud.wrong.hidden = body.wrongWay < 0.8 || this.finishedAt !== null;
-    if (hud.draft) hud.draft.hidden = body.draft < 0.5;
-    rows.forEach((row, index) => {
+    this.toggle('wrong', body.wrongWay < 0.8 || this.finishedAt !== null);
+    this.toggle('draft', body.draft < 0.5);
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
       const element = this.rows[index];
-      if (!element) return;
+      if (!element) continue;
+      const key = `${row.slot}|${row.place}|${row.me ? 1 : 0}|${row.finishMs === null ? 0 : 1}`;
+      if (this.rowKeys[index] === key) continue;
+      this.rowKeys[index] = key;
       element.classList.toggle('me', row.me);
       element.classList.toggle('done', row.finishMs !== null);
       element.children[0].textContent = String(row.place);
       const dot = element.children[1];
       if (dot instanceof HTMLElement) dot.style.background = SLOT_COLORS[row.slot % SLOT_COLORS.length];
       element.children[2].textContent = row.name;
-    });
+    }
   }
 
   private drawMinimap(): void {
@@ -902,9 +965,9 @@ export class Game {
       const next = this.pending.pop();
       if (next) next.visible = true;
     }
-    const frameMs = now - this.last;
+    const rawDt = Math.max(0, (now - this.last) / 1000);
     this.last = now;
-    const dt = Math.min(0.05, frameMs / 1000);
+    const dt = Math.min(0.05, rawDt);
     if (this.gate.frame(now, this.pending.length)) {
       this.hud.loading?.classList.add('done');
       this.events.onReady();
@@ -946,8 +1009,8 @@ export class Game {
     this.dust.setViewport(this.renderer.domElement.height, this.camera.fov);
     this.dust.update(this.elapsed);
     this.particles.setViewport(scale);
-    this.updateHud(clock);
-    this.pipeline.render(dt);
+    this.updateHud(clock, dt);
+    this.pipeline.render(rawDt, this.gate.ready);
     const wall = began - this.previous - this.rested;
     this.previous = began;
     const cost = Math.max(performance.now() - began, Math.min(2000, wall) - 17);

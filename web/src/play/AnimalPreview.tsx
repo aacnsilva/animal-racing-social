@@ -83,8 +83,8 @@ export function AnimalPreview({ species, color }: { species: Species; color: str
       discGeometry.dispose();
       rimGeometry.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
       renderer.domElement.remove();
-      window.setTimeout(() => renderer.forceContextLoss(), 1500);
     };
   }, [species, color]);
 

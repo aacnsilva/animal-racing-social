@@ -4,7 +4,25 @@ import { describe, it } from 'node:test';
 import { property, type Source } from '../../shared/testing/property.ts';
 import { gridIndices, TrackPath } from '../src/lib/track.ts';
 import type { Segment } from '../src/lib/types.ts';
-import { canvasTouchAction, isSoftwareRenderer, TierGovernor } from '../src/race/viewport.ts';
+import {
+  canvasTouchAction,
+  effectivePixelRatio,
+  isSoftwareRenderer,
+  MIN_PIXEL_RATIO,
+  msaaSamples,
+  readStoredTier,
+  RESETTLE_SECONDS,
+  SETTLE_SECONDS,
+  SHARP_PIXEL_RATIO,
+  SLOW_WINDOWS,
+  SOFTWARE_TIER,
+  TIER_MEMORY_MS,
+  TierGovernor,
+  TIERS,
+  WINDOW_SECONDS,
+  writeStoredTier,
+  type TierStore,
+} from '../src/race/viewport.ts';
 
 type Venue = { id: string; segments: Segment[]; lapLength: number };
 
@@ -118,6 +136,200 @@ void describe('quality tiers step down on very slow frames (c46ed17)', () => {
         else assert.equal(governor.level, level, 'smooth frames lowered the quality');
       },
       { runs: 120 },
+    );
+  });
+});
+
+void describe('the governor reacts within a couple of seconds and ignores hitches', () => {
+  void it('reaches the lowest tier within a bounded time at any sustained slow rate', () => {
+    property(
+      'slow frame rates settle quickly',
+      (source) => {
+        const pace = source.pick([source.float(1 / 40, 0.05), source.float(0.05, 0.12), source.float(0.14, 1.5)]);
+        return {
+          level: source.int(0, 3),
+          pace,
+          frames: Array.from({ length: 400 }, () => pace * source.float(0.95, 1.05)),
+        };
+      },
+      ({ level, pace, frames }) => {
+        const governor = new TierGovernor(level, 4);
+        const longest = pace * 1.05;
+        const decision = SLOW_WINDOWS * Math.max(WINDOW_SECONDS + longest, 2 * longest);
+        const steps = pace * 0.95 > 0.12 ? 1 : 4 - level;
+        const limit = SETTLE_SECONDS + longest + steps * decision + (steps - 1) * (RESETTLE_SECONDS + longest);
+        let elapsed = 0;
+        for (const dt of frames) {
+          if (governor.level === 4) break;
+          elapsed += dt;
+          governor.sample(dt);
+        }
+        assert.equal(governor.level, 4, `stuck on tier ${governor.level} at ${(pace * 1000).toFixed(0)} ms frames`);
+        assert.ok(elapsed <= limit + 1e-9, `took ${elapsed.toFixed(2)} s, limit ${limit.toFixed(2)} s`);
+        if (pace <= 0.05) assert.ok(elapsed <= 5, `took ${elapsed.toFixed(2)} s at ${(pace * 1000).toFixed(0)} ms`);
+        if (pace * 0.95 > 0.12 && pace <= 0.25) assert.ok(elapsed <= 2.5, `took ${elapsed.toFixed(2)} s`);
+      },
+      { runs: 300 },
+    );
+  });
+
+  void it('never lowers the tier for isolated hitches between smooth frames', () => {
+    property(
+      'isolated hitches are ignored',
+      (source) => ({
+        level: source.int(0, 3),
+        smooth: source.float(0.004, 1 / 60),
+        bursts: source.array(1, 12, (inner) => ({ gap: inner.int(90, 400), hitch: inner.float(0.03, 8) })),
+      }),
+      ({ level, smooth, bursts }) => {
+        const governor = new TierGovernor(level, 4);
+        for (const burst of bursts) {
+          for (let frame = 0; frame < burst.gap; frame += 1) assert.equal(governor.sample(smooth), false);
+          assert.equal(governor.sample(burst.hitch), false, `a ${burst.hitch.toFixed(2)} s hitch lowered the tier`);
+        }
+        for (let frame = 0; frame < 400; frame += 1) governor.sample(smooth);
+        assert.equal(governor.level, level);
+        assert.equal(governor.stable, true);
+      },
+      { runs: 300 },
+    );
+  });
+
+  void it('ignores frames sampled while loading and only calls a smooth rate stable', () => {
+    property(
+      'loading frames are held, slow frames are never stable',
+      (source) => ({
+        level: source.int(0, 3),
+        loading: Array.from({ length: source.int(1, 200) }, () => source.float(0.03, 4)),
+        slow: Array.from({ length: 200 }, () => source.float(1 / 40, 0.5)),
+      }),
+      ({ level, loading, slow }) => {
+        const governor = new TierGovernor(level, 4);
+        for (const dt of loading) {
+          governor.hold();
+          assert.equal(governor.sample(dt), false);
+        }
+        assert.equal(governor.level, level, 'frames taken while loading lowered the tier');
+        governor.hold();
+        for (const dt of slow) {
+          governor.sample(dt);
+          assert.equal(governor.stable, false, 'a slow frame rate was called stable');
+        }
+        assert.equal(governor.level, 4);
+      },
+      { runs: 150 },
+    );
+  });
+});
+
+void describe('render resolution stays inside the tier, the display and the pixel budget', () => {
+  void it('never renders more pixels than the budget unless the minimum ratio forces it', () => {
+    property(
+      'pixel ratio is capped three ways',
+      (source) => ({
+        tier: source.pick(TIERS),
+        device: source.pick([1, 1.25, 1.5, 2, 2.625, 3, source.float(0.5, 4)]),
+        width: source.int(1, 5120),
+        height: source.int(1, 2880),
+        maxSamples: source.pick([0, 2, 4, 8]),
+      }),
+      ({ tier, device, width, height, maxSamples }) => {
+        const ratio = effectivePixelRatio(tier.pixelRatio, device, width, height, tier.budget);
+        assert.ok(ratio > 0 && ratio <= tier.pixelRatio + 1e-9 && ratio <= device + 1e-9);
+        const pixels = width * height * ratio * ratio;
+        if (ratio > MIN_PIXEL_RATIO) assert.ok(pixels <= tier.budget * (1 + 1e-9), `${pixels} px over budget`);
+        const samples = msaaSamples(device, tier.samples, maxSamples);
+        assert.ok(samples >= 0 && samples <= tier.samples && samples <= maxSamples);
+        if (ratio >= SHARP_PIXEL_RATIO || device >= SHARP_PIXEL_RATIO)
+          assert.equal(samples, 0, 'multisampled a high-density target');
+      },
+      { runs: 500 },
+    );
+  });
+
+  void it('keeps every runtime tier on the same shader set and makes each one cheaper', () => {
+    assert.equal(SOFTWARE_TIER.direct, true);
+    TIERS.forEach((tier, index) => {
+      assert.ok(!tier.direct, `tier ${index} switches tone mapping`);
+      assert.ok(tier.shadow > 0, `tier ${index} switches shadows off`);
+      assert.ok(tier.shadow <= 1024 && tier.samples <= 2);
+      const previous = TIERS[index - 1];
+      if (!previous) return;
+      assert.ok(tier.pixelRatio <= previous.pixelRatio && tier.budget < previous.budget);
+      assert.ok(tier.samples <= previous.samples && tier.shadow <= previous.shadow && tier.detail < previous.detail);
+      assert.ok(previous.bloom || !tier.bloom, `tier ${index} turns bloom back on`);
+    });
+  });
+});
+
+function memoryStore(): TierStore & { data: Map<string, string> } {
+  const data = new Map<string, string>();
+  return { data, getItem: (key) => data.get(key) ?? null, setItem: (key, value) => void data.set(key, value) };
+}
+
+void describe('the settled tier is remembered per GPU', () => {
+  void it('returns what was stored for the same GPU until it expires', () => {
+    property(
+      'stored tiers round-trip per renderer',
+      (source) => ({
+        gpu: source.pick(HARDWARE),
+        other: source.pick(HARDWARE),
+        level: source.int(0, 4),
+        at: source.int(0, 2_000_000_000_000),
+        age: source.pick([source.int(0, TIER_MEMORY_MS), source.int(TIER_MEMORY_MS + 1, TIER_MEMORY_MS * 4)]),
+      }),
+      ({ gpu, other, level, at, age }) => {
+        const store = memoryStore();
+        writeStoredTier(store, gpu, level, at);
+        const fresh = age <= TIER_MEMORY_MS;
+        assert.equal(readStoredTier(store, gpu, 4, at + age), fresh ? level : null);
+        assert.equal(readStoredTier(store, gpu, 4, at - 1), null);
+        if (other !== gpu) assert.equal(readStoredTier(store, other, 4, at), null);
+        assert.equal(readStoredTier(store, gpu, level - 1, at), null);
+      },
+      { runs: 300 },
+    );
+  });
+
+  void it('ignores missing, broken or unusable storage', () => {
+    const broken: TierStore = {
+      getItem: () => {
+        throw new Error('denied');
+      },
+      setItem: () => {
+        throw new Error('denied');
+      },
+    };
+    assert.equal(readStoredTier(null, 'Apple M2', 4, 0), null);
+    assert.equal(readStoredTier(broken, 'Apple M2', 4, 0), null);
+    assert.doesNotThrow(() => writeStoredTier(null, 'Apple M2', 2, 0));
+    assert.doesNotThrow(() => writeStoredTier(broken, 'Apple M2', 2, 0));
+    property(
+      'garbage in storage is not a tier',
+      (source) =>
+        source.pick([
+          '',
+          '3',
+          'null',
+          '[]',
+          '{',
+          '{"level":2}',
+          '{"level":"2","at":0}',
+          '{"level":2.5,"at":0}',
+          '{"level":-1,"at":0}',
+          '{"level":9,"at":0}',
+          '{"level":2,"at":null}',
+          source.string(0, 12, '{}[]":,0123456789levat'),
+        ]),
+      (raw) => {
+        const store = memoryStore();
+        writeStoredTier(store, 'Apple M2', 2, 0);
+        for (const key of store.data.keys()) store.data.set(key, raw);
+        const level = readStoredTier(store, 'Apple M2', 4, 0);
+        assert.ok(level === null || (Number.isInteger(level) && level >= 0 && level <= 4), raw);
+        assert.equal(readStoredTier(store, '', 4, 0), null);
+      },
+      { runs: 200 },
     );
   });
 });

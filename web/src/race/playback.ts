@@ -49,12 +49,17 @@ function blend(
   return { tick: to.tick, lap: to.lap, timeMs, entrants };
 }
 
-const byId = (tick: RaceTick) => new Map(tick.entrants.map((entrant) => [entrant.id, entrant]));
+function byId(tick: RaceTick): Map<string, TickEntrant> {
+  const lookup = new Map<string, TickEntrant>();
+  for (const entrant of tick.entrants) lookup.set(entrant.id, entrant);
+  return lookup;
+}
 
 function recordFinishes(finishes: Map<string, FinishInfo>, previous: RaceTick | null, tick: RaceTick): void {
-  const prev = previous ? byId(previous) : null;
+  let prev: Map<string, TickEntrant> | null = null;
   for (const entrant of tick.entrants) {
     if (entrant.state !== 'FINISHED' || finishes.has(entrant.id)) continue;
+    if (!prev && previous) prev = byId(previous);
     const before = prev?.get(entrant.id);
     finishes.set(entrant.id, {
       tick: before && before.state !== 'FINISHED' ? tick.tick : Math.max(0, tick.tick - 12),
@@ -158,6 +163,8 @@ export class ReplayPlayback implements FrameSource {
   speed = 1;
   private listeners = new Set<() => void>();
   private lastNotifiedTick = -1;
+  private lookupTick: RaceTick | null = null;
+  private lookup: Map<string, TickEntrant> | null = null;
 
   constructor(ticks: RaceTick[], tickMs: number) {
     this.ticks = ticks.toSorted((a, b) => a.tick - b.tick);
@@ -221,7 +228,7 @@ export class ReplayPlayback implements FrameSource {
   frame(now: number): Frame | null {
     if (!this.ticks.length) return null;
     if (this.playing) {
-      this.clockMs += (now - this.lastNow) * this.speed;
+      this.clockMs += Math.max(0, now - this.lastNow) * this.speed;
       if (this.clockMs >= this.durationMs) {
         this.clockMs = this.durationMs;
         this.playing = false;
@@ -229,7 +236,7 @@ export class ReplayPlayback implements FrameSource {
       }
     }
     this.lastNow = now;
-    const exact = this.clockMs / this.tickMs;
+    const exact = Math.max(0, this.clockMs / this.tickMs);
     const index = Math.min(this.ticks.length - 1, Math.floor(exact));
     const next = this.ticks[Math.min(this.ticks.length - 1, index + 1)];
     const current = this.ticks[index];
@@ -238,6 +245,10 @@ export class ReplayPlayback implements FrameSource {
       this.lastNotifiedTick = index;
       this.notify();
     }
-    return blend(byId(current), next, alpha, this.tickMs, this.finishes);
+    if (this.lookupTick !== current || !this.lookup) {
+      this.lookupTick = current;
+      this.lookup = byId(current);
+    }
+    return blend(this.lookup, next, alpha, this.tickMs, this.finishes);
   }
 }

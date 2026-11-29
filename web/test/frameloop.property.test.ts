@@ -81,4 +81,12 @@ void describe('frame rests only happen under software rendering (3584f0d)', () =
       { runs: 500 },
     );
   });
+
+  void it('takes the rest in both render loops from the same software-only rule', () => {
+    for (const file of ['../src/play/game.ts', '../src/race/scene.ts']) {
+      const code = readFileSync(new URL(file, import.meta.url), 'utf8');
+      assert.match(code, /this\.rested = restAfterFrame\(cost, this\.software\)/, file);
+      assert.equal(code.split('window.setTimeout(').length - 1, file.endsWith('scene.ts') ? 1 : 2, file);
+    }
+  });
 });
