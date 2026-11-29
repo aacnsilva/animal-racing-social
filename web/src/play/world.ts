@@ -68,6 +68,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, atmosphere: Atmosph
   sun.shadow.radius = 2.5;
   add(sun.target);
   const sunOffset = atmosphere.sunDirection.clone().multiplyScalar(170);
+  let shadowsSettled = false;
 
   let land: LandVenue | null = null;
   let patch: (<T extends THREE.Material>(material: T, caustics?: number) => T) | null = null;
@@ -332,7 +333,8 @@ export function buildWorld(scene: THREE.Scene, track: Track, atmosphere: Atmosph
     },
     setDetail: (detail, shadow) => {
       land?.setDetail(detail);
-      sun.castShadow = shadow > 0;
+      if (!shadowsSettled) sun.castShadow = shadow > 0;
+      shadowsSettled = true;
       if (shadow > 0 && sun.shadow.mapSize.x !== shadow) {
         sun.shadow.mapSize.set(shadow, shadow);
         sun.shadow.map?.dispose();

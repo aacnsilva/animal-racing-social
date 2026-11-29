@@ -29,7 +29,11 @@ const srgb = (c: [number, number, number]): [number, number, number] => [
 
 export const surfaceTextures = memo((kind: string): SurfaceTextures => {
   const size = 512;
-  const field = (value: (i: number) => number) => Float32Array.from({ length: size * size }, (_, i) => value(i));
+  const field = (value: (i: number) => number) => {
+    const out = new Float32Array(size * size);
+    for (let i = 0; i < out.length; i += 1) out[i] = value(i);
+    return out;
+  };
   const broad = tileFbm(size, 4, 4, 3);
   const medium = tileFbm(size, 16, 3, 7);
   const fine = tileNoise(size, 128, 13);
